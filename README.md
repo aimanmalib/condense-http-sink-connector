@@ -1,8 +1,19 @@
-# Condense HTTP Sink Connector
+<p align="center"><img src="docs/brand/logo.svg" width="112" height="112" alt="Condense HTTP Sink Connector"></p>
 
-[![test](https://github.com/aimanmalib/condense-http-sink-connector/actions/workflows/test.yml/badge.svg)](https://github.com/aimanmalib/condense-http-sink-connector/actions/workflows/test.yml)
+<h1 align="center">Condense HTTP Sink Connector</h1>
 
-Reads one or more Kafka topics and sends the records to an HTTP endpoint: a webhook, a REST API or a dashboard's ingest route. Built for [Condense](https://www.condense.io) pipelines, and it runs against any Kafka cluster.
+<p align="center"><a href="https://github.com/aimanmalib/condense-http-sink-connector/actions/workflows/test.yml"><img src="https://github.com/aimanmalib/condense-http-sink-connector/actions/workflows/test.yml/badge.svg" alt="test"></a> <a href="https://github.com/aimanmalib/condense-http-sink-connector/releases"><img src="https://img.shields.io/github/v/release/aimanmalib/condense-http-sink-connector?color=181818" alt="release"></a> <a href="https://github.com/aimanmalib/condense-http-sink-connector/pkgs/container/condense-http-sink-connector"><img src="https://img.shields.io/badge/image-ghcr.io-181818" alt="container image on GHCR"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-181818" alt="Apache-2.0 licence"></a></p>
+
+<p align="center"><b>Kafka to any HTTP endpoint, without losing a record when the endpoint goes down.</b><br>
+<i>Dari Kafka ke mana-mana endpoint HTTP, tanpa kehilangan satu rekod pun bila endpoint jatuh.</i><br>
+<a href="#quick-start">Quick start</a> · <a href="#configuration">Configuration</a> · <a href="#limits">Limits</a> · <a href="#bahasa-melayu">Bahasa Melayu</a><br>
+Built in Malaysia by <a href="https://aimanmalib.com">Aiman Malib</a> · <a href="https://sasateguh.com">Sasa Teguh</a></p>
+
+A Kafka consumer for [Condense](https://www.condense.io) pipelines, and any other Kafka cluster, that sends records to a webhook, a REST API or a dashboard's ingest route. In the drill below the endpoint answered 503 for 20 seconds while 100 records a second kept arriving: all 5,960 records written were accepted, the backlog cleared within 4 seconds of the endpoint coming back, and none was skipped. It signs requests, adds idempotency keys, speaks OAuth 2.0, and exposes Prometheus metrics. Each number on this page comes from a test or a measurement in this repository.
+
+<p align="center"><img src="docs/images/outage-recovery.png" width="720" alt="Chart: records written to Kafka and records accepted by the endpoint over 60 seconds. During a 20-second 503 outage the accepted line stays flat, then jumps back to the written line within 4 seconds of recovery; 5,960 written, 5,960 accepted."></p>
+
+<p align="center"><sub>Measured with <a href="bench/outage.mjs"><code>bench/outage.mjs</code></a> on a local Kafka broker; raw samples in <a href="docs/data/outage.csv"><code>docs/data/outage.csv</code></a>.</sub></p>
 
 ```mermaid
 flowchart LR
@@ -13,26 +24,28 @@ flowchart LR
   E -- "down, 401, 5xx...: retry, nothing committed" --> S
 ```
 
+## What it does
+
 - **At-least-once.** Offsets are committed only after the endpoint answers 2xx. While the endpoint is down or misconfigured, the connector keeps retrying and never skips a record.
 - **Bad records do not block a partition.** Only `400` and `422` (configurable) mean "these records are wrong". A refused batch is resent record by record, so only the bad records are dropped or copied to a dead-letter topic.
 - **A broken endpoint does not lose data.** No answer, redirects, `401`, `403`, `404`, `413`, `429` and `5xx` are treated as endpoint problems: retried with backoff (or the endpoint's `Retry-After`), nothing committed. Redirects are not followed, because a redirected POST becomes a GET without the body.
 - **Receivers can trust and dedupe what arrives.** Optional HMAC-SHA256 signatures in the webhook style Stripe uses, and an `Idempotency-Key` on every request.
+- **Endpoint auth.** Static headers, or OAuth 2.0 client credentials with the token cached and refreshed on 401.
+- **Bodies sized for real servers.** Requests close at `BATCH_MAX_BYTES` (900 kB by default), under the 1 MiB body limit nginx applies out of the box.
 - **Records arrive as written.** JSON values pass through unchanged, so large integers and `1.10` keep their exact text. Binary values and keys are sent as base64.
 - **Operable.** Prometheus `/metrics` and `/healthz`, a log line every 30 seconds, and it waits for Kafka and its topics instead of crashing when it starts first.
 - **Named client.** Every request carries `User-Agent: condense-http-sink/<version>`. Cloudflare's browser integrity check answers the default agent of many HTTP libraries with 403 (error 1010), which is how this connector started: a relay in a Condense pipeline could not reach a dashboard behind Cloudflare.
 
-## Try it in one command
+## Quick start
 
 ```bash
 cd examples/quickstart
 docker compose up --build
 ```
 
-This starts Kafka, a producer writing telematics records for five trucks, the connector, and a receiver that checks every signature. The receiver prints lines like:
+This starts Kafka, a producer writing telematics records for five trucks, the connector, and a receiver that checks every signature. A real run:
 
-```
-1 record(s), signature ok, telematics-0-35-35 | last: TRUCK_001 45 km/h | total 36
-```
+<p align="center"><img src="docs/images/quickstart.png" width="720" alt="Terminal output of the quickstart: the connector waits for the telematics topic, then sends; the receiver prints batches with signature ok and idempotency keys; the metrics endpoint shows 40 records delivered in 13 requests, all HTTP 200."></p>
 
 Metrics are on http://localhost:9464/metrics. Stop with Ctrl+C, then `docker compose down`.
 
@@ -53,7 +66,7 @@ docker run --env-file .env condense-http-sink
 
 Each release is also published as `ghcr.io/aimanmalib/condense-http-sink-connector:<version>` (amd64 and arm64).
 
-In Condense, publish this repository (or your fork) as an **Output Connector** and set the variables below as its ENVs. Use the Password type for `KAFKA_PASSWORD`, `HMAC_SECRET` and for `HTTP_HEADERS` when it holds a token. The defaults (`KAFKA_SSL=false`, `scram-sha-512`) match the SASL_PLAINTEXT / SCRAM-SHA-512 workspace cluster used in Configure 2026.
+In Condense, publish this repository (or your fork) as an **Output Connector** and set the variables below as its ENVs. Use the Password type for `KAFKA_PASSWORD`, `HMAC_SECRET`, `OAUTH2_CLIENT_SECRET` and for `HTTP_HEADERS` when it holds a token. The defaults (`KAFKA_SSL=false`, `scram-sha-512`) match the SASL_PLAINTEXT / SCRAM-SHA-512 workspace cluster used in Configure 2026.
 
 ## Configuration
 
@@ -76,9 +89,14 @@ In Condense, publish this repository (or your fork) as an **Output Connector** a
 | `HMAC_SECRET` | none | Signs every request (see [Verifying signatures](#verifying-signatures)). |
 | `SIGNATURE_HEADER` | `x-signature` | Header that carries the signature. |
 | `IDEMPOTENCY_HEADER` | `idempotency-key` | Header that carries the request key. `none` turns it off. |
+| `OAUTH2_TOKEN_URL` | none | Turns on OAuth 2.0 client credentials: `Authorization: Bearer <token>` on every request. |
+| `OAUTH2_CLIENT_ID` / `OAUTH2_CLIENT_SECRET` | required with the above | Client credentials. Never logged. |
+| `OAUTH2_SCOPE` / `OAUTH2_AUDIENCE` | none | Sent with the token request when set. |
+| `OAUTH2_AUTH_METHOD` | `basic` | `basic` (credentials in the Authorization header, RFC 6749 §2.3.1) or `post` (in the form body). |
 | `BODY_FORMAT` | `ndjson` | `ndjson`, `json-array` or `single` (one request per record). |
 | `PAYLOAD` | `value` | `value` sends the record value. `envelope` sends `{topic, partition, offset, timestamp, key, headers, value}`. |
 | `BATCH_SIZE` | `100` | Records per request. With `single`, the number of records sent between offset commits. |
+| `BATCH_MAX_BYTES` | `900000` | A request closes before its record data passes this size; `0` = no limit. A single larger record is sent alone. |
 | `RETRIES` | `5` | Attempts per request before the batch is handed back to kafkajs, which retries it and then restarts the consumer from the last committed offset. Retrying never stops while the endpoint keeps failing. |
 | `RETRY_BACKOFF_MS` | `1000` | First wait; doubles on every retry. The connector keeps its group heartbeat alive while it waits. |
 | `RETRY_AFTER_MAX_MS` | `60000` | Longest wait the connector accepts from an endpoint's `Retry-After`. |
@@ -96,7 +114,7 @@ Values that are JSON are sent as written. Other text is sent as a JSON string in
 ```http
 POST /ingest HTTP/1.1
 content-type: application/x-ndjson
-user-agent: condense-http-sink/0.2.0
+user-agent: condense-http-sink/0.3.0
 idempotency-key: telematics-0-1520-1520
 x-kafka-source: telematics/0/1520-1520
 x-signature: t=1796643125,v1=1cc5cc3f49c5beb3cdddfd48f90a9c14f0e2a3d13a80a05e5beac7a1cce02376
@@ -108,6 +126,7 @@ x-signature: t=1796643125,v1=1cc5cc3f49c5beb3cdddfd48f90a9c14f0e2a3d13a80a05e5be
 |---|---|---|
 | `content-type` | always | `application/x-ndjson`, `application/json` or `text/plain; charset=utf-8` |
 | `user-agent` | always | `condense-http-sink/<version>` or `HTTP_USER_AGENT` |
+| `authorization` | OAuth 2.0 is on | `Bearer <token>`, fetched again once when the endpoint answers 401 |
 | `idempotency-key` | unless `IDEMPOTENCY_HEADER=none` | `<topic>-<partition>-<first offset>-<last offset>` |
 | `x-kafka-source` | always | `<topic>/<partition>/<first offset>-<last offset>` |
 | `x-signature` | `HMAC_SECRET` is set | `t=<unix seconds>,v1=<hex HMAC-SHA256>` |
@@ -194,6 +213,25 @@ Moving the offset commit before the HTTP call makes step 2 fail with records mis
 - Within one partition, records are sent in order, one partition batch at a time (the kafkajs default).
 - One endpoint per connector. Run one connector per endpoint, each with its own `KAFKA_GROUP_ID`.
 
+## Bahasa Melayu
+
+Connector ini membaca topik Kafka dan menghantar rekodnya ke endpoint HTTP: webhook, REST API atau laluan ingest papan pemuka. Ia dibina untuk saluran [Condense](https://www.condense.io), dan berjalan atas mana-mana kluster Kafka.
+
+- **Tiada rekod hilang.** Offset hanya di-commit selepas endpoint menjawab 2xx. Bila endpoint jatuh atau tersalah tetapan (tiada jawapan, redirect, 401, 403, 404, 413, 429, 5xx), connector terus mencuba semula dan tidak melangkau apa-apa. Dalam ujian di atas, endpoint menjawab 503 selama 20 saat: kesemua 5,960 rekod tetap diterima.
+- **Rekod rosak tidak menyekat aliran.** Hanya 400 dan 422 dikira rekod rosak. Batch yang ditolak dihantar semula satu demi satu, jadi hanya rekod rosak yang dibuang atau disalin ke topik DLQ.
+- **Penerima boleh percaya dan menapis pendua.** Tandatangan HMAC-SHA256 (contoh pengesah Node dan Python di atas), `Idempotency-Key` pada setiap request, OAuth 2.0 client credentials.
+- **Mudah dipantau.** `/metrics` Prometheus dan `/healthz`.
+
+Cara paling cepat mencuba: `cd examples/quickstart && docker compose up --build`. Untuk Condense, terbitkan repo ini sebagai **Output Connector** dan isi pemboleh ubah dalam jadual Configuration sebagai ENV.
+
 ## License
 
-Apache-2.0. See [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+Apache-2.0. See [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+Made by [Aiman Malib](https://aimanmalib.com) at [Sasa Teguh](https://sasateguh.com), Malaysia.
+
+## Work with Sasa Teguh
+
+I built this project. I run [Sasa Teguh](https://sasateguh.com), a studio in Malaysia that builds websites found on Google and in AI answers, and sets up systems like this one for businesses.
+
+[Book a call](https://sasateguh.com/book) · hello@sasateguh.com · [More from Sasa Teguh](https://github.com/sasateguh)

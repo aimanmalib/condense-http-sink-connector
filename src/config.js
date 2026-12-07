@@ -71,6 +71,28 @@ function headerName(env, name, fallback) {
   return v;
 }
 
+// OAuth 2.0 client credentials (RFC 6749 §4.4). Off unless OAUTH2_TOKEN_URL is set.
+function oauth2(env) {
+  const tokenUrl = (env.OAUTH2_TOKEN_URL || "").trim();
+  if (!tokenUrl) return null;
+  try {
+    if (!["http:", "https:"].includes(new URL(tokenUrl).protocol)) throw new Error();
+  } catch {
+    throw new ConfigError("OAUTH2_TOKEN_URL must be an http(s) URL");
+  }
+  const clientId = env.OAUTH2_CLIENT_ID || "";
+  const clientSecret = env.OAUTH2_CLIENT_SECRET || "";
+  if (!clientId || !clientSecret) throw new ConfigError("OAUTH2_TOKEN_URL needs OAUTH2_CLIENT_ID and OAUTH2_CLIENT_SECRET");
+  return {
+    tokenUrl,
+    clientId,
+    clientSecret,
+    scope: (env.OAUTH2_SCOPE || "").trim(),
+    audience: (env.OAUTH2_AUDIENCE || "").trim(),
+    authMethod: oneOf(env, "OAUTH2_AUTH_METHOD", ["basic", "post"], "basic"),
+  };
+}
+
 function statuses(raw) {
   const list = (raw || "400,422").split(",").map((s) => s.trim()).filter(Boolean);
   const out = list.map(Number);
@@ -130,11 +152,13 @@ export function loadConfig(env, version = "0.0.0") {
       signatureHeader: headerName(env, "SIGNATURE_HEADER", "x-signature"),
       // Same records -> same key, so an endpoint can drop the copies that at-least-once delivery may send.
       idempotencyHeader: headerName(env, "IDEMPOTENCY_HEADER", "idempotency-key"),
+      oauth2: oauth2(env),
     },
     sink: {
       bodyFormat: oneOf(env, "BODY_FORMAT", BODY_FORMATS, "ndjson"),
       payload: oneOf(env, "PAYLOAD", PAYLOADS, "value"),
       batchSize: int(env, "BATCH_SIZE", 100, 1),
+      batchMaxBytes: int(env, "BATCH_MAX_BYTES", 900000, 0),
       retries: int(env, "RETRIES", 5, 1),
       retryBackoffMs: int(env, "RETRY_BACKOFF_MS", 1000, 0),
       rejectStatuses: statuses(env.REJECT_STATUSES),
@@ -146,6 +170,9 @@ export function loadConfig(env, version = "0.0.0") {
       port: int(env, "METRICS_PORT", 0, 0),
     },
   };
+  if (cfg.http.oauth2 && "authorization" in cfg.http.headers) {
+    throw new ConfigError("HTTP_HEADERS cannot set Authorization when OAUTH2_TOKEN_URL is set");
+  }
   for (const own of [cfg.http.signatureHeader, cfg.http.idempotencyHeader]) {
     if (own && own in cfg.http.headers) throw new ConfigError(`HTTP_HEADERS cannot set "${own}": the connector sets it`);
   }

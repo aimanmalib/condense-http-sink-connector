@@ -199,7 +199,7 @@ test("httpPoster: real request carries body, headers and a named User-Agent; tim
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const { port } = server.address();
   try {
-    const cfg = loadConfig({ ...base, HTTP_URL: `http://127.0.0.1:${port}/in`, HTTP_HEADERS: '{"Authorization":"Bearer t0k"}', HTTP_TIMEOUT_MS: "200" }, "9.9.9");
+    const cfg = loadConfig({ ...base, HTTP_URL: `http://127.0.0.1:${port}/in`, HTTP_HEADERS: '{"Authorization":"Bearer t0k"}' }, "9.9.9");
     const { status } = await httpPoster(cfg.http)({ body: '{"a":1}\n', contentType: "application/x-ndjson" });
     assert.equal(status, 202);
     assert.equal(seen[0].method, "POST");
@@ -324,6 +324,72 @@ test("metrics: Prometheus text and health", async () => {
       "condense_http_sink_request_duration_seconds_count 2",
     ]) assert.ok(text.includes(line), line);
   } finally {
+    server.close();
+  }
+});
+
+test("chunks: BATCH_MAX_BYTES closes a request before the body gets too big; an oversized record goes alone", () => {
+  const m = (n) => ({ offset: "0", key: null, value: Buffer.alloc(n, 97) });
+  const sizes = [...chunks([m(400), m(400), m(400), m(2000), m(10)], 100, 1000)].map((c) => c.map((x) => x.value.length));
+  assert.deepEqual(sizes, [[400, 400], [400], [2000], [10]]);
+  assert.equal([...chunks([m(400), m(400), m(400)], 100, 0)].length, 1);
+  assert.equal(loadConfig(base).sink.batchMaxBytes, 900000);
+});
+
+test("oauth2: config is checked", () => {
+  assert.equal(loadConfig(base).http.oauth2, null);
+  const o = { ...base, OAUTH2_TOKEN_URL: "https://auth.example.com/token", OAUTH2_CLIENT_ID: "id", OAUTH2_CLIENT_SECRET: "s" };
+  assert.equal(loadConfig(o).http.oauth2.authMethod, "basic");
+  assert.throws(() => loadConfig({ ...o, OAUTH2_CLIENT_SECRET: "" }), /OAUTH2_CLIENT_SECRET/);
+  assert.throws(() => loadConfig({ ...o, OAUTH2_TOKEN_URL: "ftp://x" }), /OAUTH2_TOKEN_URL/);
+  assert.throws(() => loadConfig({ ...o, HTTP_HEADERS: '{"Authorization":"Bearer x"}' }), /Authorization/);
+});
+
+test("oauth2: token cached, refreshed once on 401, secrets never in the log", async () => {
+  let issued = 0;
+  let valid = "";
+  const tokenCalls = [];
+  const api = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      if (req.url === "/token") {
+        tokenCalls.push({ auth: req.headers.authorization, body });
+        if (process.env.__FAIL_TOKEN) return res.writeHead(401, { "content-type": "application/json" }).end('{"error":"invalid_client"}');
+        valid = `tok${++issued}`;
+        return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ access_token: valid, expires_in: 3600 }));
+      }
+      api.push(req.headers.authorization);
+      res.writeHead(req.headers.authorization === `Bearer ${valid}` ? 200 : 401).end();
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const logs = [];
+  try {
+    const cfg = loadConfig({ ...base, HTTP_URL: `${url}/in`, OAUTH2_TOKEN_URL: `${url}/token`, OAUTH2_CLIENT_ID: "my id", OAUTH2_CLIENT_SECRET: "p@ss:word", OAUTH2_SCOPE: "ingest" });
+    const post = httpPoster(cfg.http, globalThis.fetch, undefined, (l) => logs.push(l));
+    const req = { body: "{}\n", contentType: "application/x-ndjson" };
+    assert.equal((await post(req)).status, 200);
+    assert.equal((await post(req)).status, 200);
+    assert.equal(tokenCalls.length, 1, "token should be cached");
+    assert.equal(tokenCalls[0].auth, `Basic ${Buffer.from("my%20id:p%40ss%3Aword").toString("base64")}`);
+    assert.equal(tokenCalls[0].body, "grant_type=client_credentials&scope=ingest");
+
+    valid = "rotated-on-server"; // the cached token is now refused
+    assert.equal((await post(req)).status, 200);
+    assert.equal(tokenCalls.length, 2, "a 401 should fetch a new token once");
+    assert.deepEqual(api.slice(-2), ["Bearer tok1", "Bearer tok2"]);
+
+    process.env.__FAIL_TOKEN = "1";
+    const fresh = httpPoster(cfg.http, globalThis.fetch, undefined, (l) => logs.push(l));
+    assert.equal((await fresh(req)).status, 0);
+    assert.match(logs.at(-1), /token endpoint answered HTTP 401 \(invalid_client\)/);
+    assert.ok(!logs.join(" ").includes("p@ss"), "secret leaked into the log");
+  } finally {
+    delete process.env.__FAIL_TOKEN;
+    server.closeAllConnections();
     server.close();
   }
 });

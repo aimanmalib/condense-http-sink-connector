@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- OAuth 2.0 client credentials (`OAUTH2_*`): token cached, fetched again once on 401; token errors are logged without
+  the secret.
+- `BATCH_MAX_BYTES` (default 900,000): requests close before the 1 MiB body limit nginx applies by default.
+- Outage drill (`bench/outage.mjs`) and the measured chart in the README: 20 seconds of 503, 5,960 of 5,960 records
+  accepted.
+- README: logo, real quickstart output, Bahasa Melayu section. Code of Conduct, issue and pull request templates.
+- Test fix: the HTTP test no longer uses a 200 ms timeout for its normal request, which failed on a loaded machine.
+
 ## 0.2.0
 
 - HMAC-SHA256 request signatures (`HMAC_SECRET`), with a reference verifier in `src/sign.js`.

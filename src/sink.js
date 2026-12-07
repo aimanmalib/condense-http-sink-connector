@@ -146,6 +146,21 @@ export async function sendChunk({ messages, topic, partition, sink, post, sleep,
   return { delivered, rejected };
 }
 
-export function* chunks(messages, size) {
-  for (let i = 0; i < messages.length; i += size) yield messages.slice(i, i + size);
+// Splits a Kafka batch into requests of at most `size` records and about `maxBytes` of record data (0 = no byte limit),
+// so a batch of large records does not hit the endpoint's body limit (nginx refuses bodies over 1 MiB by default).
+// A single record larger than `maxBytes` still goes alone; the endpoint decides.
+export function* chunks(messages, size, maxBytes = 0) {
+  let chunk = [];
+  let bytes = 0;
+  for (const m of messages) {
+    const n = (m.value ? m.value.length : 4) + (m.key ? m.key.length : 0) + 1;
+    if (chunk.length && (chunk.length >= size || (maxBytes && bytes + n > maxBytes))) {
+      yield chunk;
+      chunk = [];
+      bytes = 0;
+    }
+    chunk.push(m);
+    bytes += n;
+  }
+  if (chunk.length) yield chunk;
 }

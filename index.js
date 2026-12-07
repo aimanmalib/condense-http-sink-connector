@@ -36,7 +36,7 @@ const consumer = kafka.consumer({ groupId: cfg.kafka.groupId });
 const producer = cfg.sink.dlqTopic ? kafka.producer() : null;
 const stopping = new AbortController(); // aborts in-flight requests and retry waits on shutdown
 const metrics = new Metrics(version);
-const httpPost = httpPoster(cfg.http, globalThis.fetch, stopping.signal);
+const httpPost = httpPoster(cfg.http, globalThis.fetch, stopping.signal, log);
 async function post(request) {
   const answer = await httpPost(request);
   metrics.request(answer.status, answer.ms);
@@ -112,7 +112,7 @@ async function main() {
   await consumer.run({
     eachBatchAutoResolve: false,
     eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary, isRunning, isStale }) => {
-      for (const chunk of chunks(batch.messages, cfg.sink.batchSize)) {
+      for (const chunk of chunks(batch.messages, cfg.sink.batchSize, cfg.sink.batchMaxBytes)) {
         if (!isRunning() || isStale() || stopping.signal.aborted) return;
         let r;
         try {
