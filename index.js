@@ -36,7 +36,9 @@ async function shutdown(signal) {
   if (stopping.signal.aborted) return;
   log(`${signal}: stopping (delivered ${totals.delivered}, rejected ${totals.rejected})`);
   stopping.abort();
-  for (const stop of stops) await stop();
+  // A stop hook that fails or hangs (a broker that is gone) does not keep the process alive.
+  setTimeout(() => process.exit(0), 10000).unref();
+  for (const stop of stops) await stop().catch((err) => log(`while stopping: ${err.message}`));
   process.exit(0);
 }
 process.on("SIGINT", () => shutdown("SIGINT"));

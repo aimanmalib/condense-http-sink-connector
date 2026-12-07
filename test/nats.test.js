@@ -2,7 +2,7 @@
 // holds undelivered messages, and the settings. test/e2e-nats.mjs runs the whole connector against a real server.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { covers, toMessage, dlqHeaders, natsOrigin, Inbox, connectOptions, sampleSubject } from "../src/nats.js";
+import { covers, toMessage, dlqHeaders, natsOrigin, Inbox, connectOptions, sampleSubject, deadLetterPattern } from "../src/nats.js";
 import { buildRequests, sendChunk } from "../src/sink.js";
 import { loadConfig, ConfigError } from "../src/config.js";
 
@@ -258,8 +258,8 @@ test("settings: without NATS_URL the connector reads Kafka as before", () => {
 
 test("settings that cannot work are refused at start, naming the variable", () => {
   for (const [extra, pattern] of [
-    [{ KAFKA_BROKERS: "k:9092" }, /both NATS_URL and KAFKA_BROKERS are set: set SOURCE=nats or SOURCE=kafka/],
-    [{ SOURCE: "pulsar" }, /SOURCE must be kafka or nats/],
+    [{ KAFKA_BROKERS: "k:9092" }, /both NATS_URL and KAFKA_BROKERS are set: set SOURCE_BROKER=nats or SOURCE_BROKER=kafka/],
+    [{ SOURCE_BROKER: "pulsar" }, /SOURCE_BROKER must be kafka or nats/],
     [{ STREAM_NAME: "" }, /missing required variable\(s\): STREAM_NAME/],
     [{ CONSUMER_NAME: " " }, /CONSUMER_NAME/],
     [{ STREAM_SUBJECTS: "a..b" }, /STREAM_SUBJECTS has an invalid subject/],
@@ -279,7 +279,7 @@ test("settings that cannot work are refused at start, naming the variable", () =
     [{ ACK_WAIT: "200ms" }, /ACK_WAIT must be at least 1000 ms/],
     [{ NATS_DELIVER_POLICY: "earliest" }, /NATS_DELIVER_POLICY must be one of all, last, new/],
     [{ BATCH_SIZE: "500", MAX_ACK_PENDING: "400" }, /MAX_ACK_PENDING must be at least BATCH_SIZE/],
-    [{ DLQ_TOPIC: "dead" }, /DLQ_TOPIC is a Kafka setting; with NATS_URL use DLQ_ENABLED=true/],
+    [{ DLQ_TOPIC: "dead" }, /DLQ_TOPIC is a Kafka setting; with NATS use DLQ_ENABLED=true/],
     [{ START_FROM: "earliest" }, /use NATS_DELIVER_POLICY/],
     [{ INPUT_TOPICS: "t" }, /use STREAM_NAME and STREAM_SUBJECTS/],
     [{ HTTP_HEADERS: '{"x-nats-source":"me"}' }, /cannot set "x-nats-source"/],
@@ -289,7 +289,8 @@ test("settings that cannot work are refused at start, naming the variable", () =
   const kafka = { KAFKA_BROKERS: "k:9092", INPUT_TOPICS: "t", HTTP_URL: "https://example.com/in" };
   assert.throws(() => loadConfig({ ...kafka, DLQ_ENABLED: "true" }), /with Kafka use DLQ_TOPIC/);
   assert.equal(loadConfig({ ...kafka, DLQ_ENABLED: "false" }).source, "kafka"); // a default left in a shared settings file is not an error
-  assert.throws(() => loadConfig({ ...kafka, SOURCE: "nats" }), /SOURCE=nats needs NATS_URL/);
+  assert.throws(() => loadConfig({ ...kafka, SOURCE_BROKER: "nats" }), /SOURCE_BROKER=nats needs NATS_URL/);
+  assert.equal(loadConfig({ ...kafka, SOURCE: "condense" }).source, "kafka"); // an unrelated variable of the platform is not ours
 });
 
 test("credentials inside NATS_URL are refused, and the message does not repeat them", () => {
@@ -303,19 +304,38 @@ test("credentials inside NATS_URL are refused, and the message does not repeat t
   }
 });
 
-test("SOURCE says which broker to read when a platform sets both", () => {
-  const both = { ...base, KAFKA_BROKERS: "k:9092", INPUT_TOPICS: "t" };
-  assert.equal(loadConfig({ ...both, SOURCE: "kafka" }).source, "kafka");
-  assert.equal(loadConfig({ ...both, SOURCE: "kafka" }).nats, null);
-  // Kafka settings that have a NATS counterpart are still refused when NATS is chosen, so nothing is silently unused.
-  assert.throws(() => loadConfig({ ...both, SOURCE: "nats" }), /INPUT_TOPICS is a Kafka setting/);
-  assert.equal(loadConfig({ ...base, KAFKA_BROKERS: "k:9092", SOURCE: "NATS" }).source, "nats");
+test("SOURCE_BROKER says which broker to read when a platform sets the variables of both", () => {
+  const both = { ...base, KAFKA_BROKERS: "k:9092", INPUT_TOPICS: "t", START_FROM: "earliest", DLQ_TOPIC: "dead", DLQ_ENABLED: "true" };
+  const asNats = loadConfig({ ...both, SOURCE_BROKER: "NATS" });
+  assert.equal(asNats.source, "nats");
+  assert.equal(asNats.sink.dlqTopic, "<subject>.dlq");
+  // The other broker's settings are named in a warning, not silently unused and not a reason to refuse the start.
+  assert.deepEqual(asNats.warnings.map((w) => w.split(" ")[0]), ["DLQ_TOPIC", "START_FROM", "INPUT_TOPICS"]);
+  assert.ok(asNats.warnings.every((w) => w.endsWith("(ignored)")));
+  const asKafka = loadConfig({ ...both, SOURCE_BROKER: "kafka" });
+  assert.equal(asKafka.source, "kafka");
+  assert.equal(asKafka.nats, null);
+  assert.equal(asKafka.sink.dlqTopic, "dead");
+  assert.match(asKafka.warnings.join(), /DLQ_ENABLED is a NATS setting; with Kafka use DLQ_TOPIC \(ignored\)/);
+  // The hint to set NATS_URL is not given to someone who chose Kafka on purpose.
+  assert.throws(() => loadConfig({ ...base, SOURCE_BROKER: "kafka" }), (err) => /missing required variable\(s\): KAFKA_BROKERS, INPUT_TOPICS$/.test(err.message));
 });
 
 test("a client certificate without MUTUAL_TLS is ignored with a warning, not silently", () => {
   const cfg = loadConfig({ ...base, NATS_TLS_ENABLED: "true", NATS_TLS_MODE: "ONE_WAY_TLS", NATS_TLS_CERT: "CERT", NATS_TLS_KEY: "KEY" });
   assert.match(cfg.warnings.join(), /NATS_TLS_CERT and NATS_TLS_KEY are ignored/);
   assert.deepEqual(loadConfig(base).warnings, []);
+});
+
+test("deadLetterPattern: what a stream must capture to hold every dead letter of a subject pattern", () => {
+  assert.deepEqual(["orders.created", "orders.*", "orders.>", ">"].map(deadLetterPattern), ["orders.created.dlq", "orders.*.dlq", "orders.>", ">"]);
+  // a stream that lists single dead-letter subjects holds the sample (orders.x.dlq) but not every dead letter of orders.*
+  const captures = (subjects, pattern) => subjects.some((s) => covers(s, deadLetterPattern(pattern)));
+  assert.equal(captures(["orders.*", "orders.x.dlq"], "orders.*"), false);
+  assert.equal(captures(["orders.*", "orders.*.dlq"], "orders.*"), true);
+  assert.equal(captures(["orders.>"], "orders.*"), true);
+  assert.equal(captures(["orders.>"], "orders.>"), true);
+  assert.equal(captures(["orders.*.dlq", "orders.*"], "orders.>"), false);
 });
 
 test("sampleSubject: one subject a pattern matches, to look up the stream of its dead letters", () => {

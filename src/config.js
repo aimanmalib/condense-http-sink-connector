@@ -221,14 +221,15 @@ function statuses(raw) {
 export function loadConfig(env, version = "0.0.0") {
   const natsServers = list(env.NATS_URL);
   const brokers = list(env.KAFKA_BROKERS || env.KAFKA_BOOTSTRAP_SERVERS);
-  // NATS_URL selects NATS JetStream; without it the connector reads Kafka, as it always has. A platform may set both
-  // for every connector: then SOURCE says which one this connector reads.
-  const chosen = (env.SOURCE || "").trim().toLowerCase();
-  if (chosen && !["kafka", "nats"].includes(chosen)) throw new ConfigError(`SOURCE must be kafka or nats, got "${env.SOURCE}"`);
+  // NATS_URL selects NATS JetStream; without it the connector reads Kafka, as it always has. A platform may set the
+  // variables of both for every connector: then SOURCE_BROKER says which one this connector reads, and the other
+  // broker's settings are ignored with a warning instead of refused.
+  const chosen = (env.SOURCE_BROKER || "").trim().toLowerCase();
+  if (chosen && !["kafka", "nats"].includes(chosen)) throw new ConfigError(`SOURCE_BROKER must be kafka or nats, got "${env.SOURCE_BROKER}"`);
   if (!chosen && natsServers.length && brokers.length) {
-    throw new ConfigError("both NATS_URL and KAFKA_BROKERS are set: set SOURCE=nats or SOURCE=kafka to say which one this connector reads");
+    throw new ConfigError("both NATS_URL and KAFKA_BROKERS are set: set SOURCE_BROKER=nats or SOURCE_BROKER=kafka to say which one this connector reads");
   }
-  if (chosen === "nats" && !natsServers.length) throw new ConfigError("SOURCE=nats needs NATS_URL");
+  if (chosen === "nats" && !natsServers.length) throw new ConfigError("SOURCE_BROKER=nats needs NATS_URL");
   const source = chosen || (natsServers.length ? "nats" : "kafka");
   const warnings = [];
   const topics = list(env.INPUT_TOPICS || env.INPUT_TOPIC || env.KAFKA_TOPIC);
@@ -238,14 +239,22 @@ export function loadConfig(env, version = "0.0.0") {
   if (source === "kafka" && !topics.length) missing.push("INPUT_TOPICS");
   if (!url) missing.push("HTTP_URL");
   if (missing.length) {
-    throw new ConfigError(`missing required variable(s): ${missing.join(", ")}${source === "kafka" && !brokers.length ? " (or NATS_URL to read from NATS JetStream)" : ""}`);
+    const hint = source === "kafka" && !brokers.length && !chosen ? " (or NATS_URL to read from NATS JetStream)" : "";
+    throw new ConfigError(`missing required variable(s): ${missing.join(", ")}${hint}`);
   }
+  // A setting of the broker that is not read would be silently unused: refused, unless SOURCE_BROKER made the choice
+  // explicit (then the environment is expected to hold both sets).
+  const other = (name, use) => {
+    const message = `${name} is a ${source === "nats" ? "Kafka" : "NATS"} setting; with ${source === "nats" ? "NATS" : "Kafka"} use ${use}`;
+    if (!chosen) throw new ConfigError(message);
+    warnings.push(`${message} (ignored)`);
+  };
   if (source === "nats") {
     for (const [name, use] of [["DLQ_TOPIC", "DLQ_ENABLED=true"], ["START_FROM", "NATS_DELIVER_POLICY"], ["INPUT_TOPICS", "STREAM_NAME and STREAM_SUBJECTS"]]) {
-      if ((env[name] || "").trim()) throw new ConfigError(`${name} is a Kafka setting; with NATS_URL use ${use}`);
+      if ((env[name] || "").trim()) other(name, use);
     }
   } else if (bool(env, "DLQ_ENABLED")) {
-    throw new ConfigError("DLQ_ENABLED is a NATS setting; with Kafka use DLQ_TOPIC");
+    other("DLQ_ENABLED", "DLQ_TOPIC");
   }
 
   let parsedUrl;

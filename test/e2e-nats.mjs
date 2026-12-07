@@ -15,8 +15,8 @@
 //   G. the connector is killed (SIGKILL) with messages in hand: the next start waits for the server to hand them
 //      back and sends them before newer messages;
 //   H. a wrong password stops the connector at once with a message that names the settings to fix;
-//   I. DLQ_ENABLED where a dead letter would be lost stops the start: no stream captures <subject>.dlq, or the stream
-//      that does is a work queue (an acknowledged message is deleted there);
+//   I. DLQ_ENABLED where a dead letter would be lost stops the start: no stream captures <subject>.dlq, the stream
+//      captures only some of the dead-letter subjects, or it is a work queue (an acknowledged message is deleted there);
 //   J. the consumer is deleted while the connector runs: it exits with code 1 instead of idling behind a healthy /healthz.
 import { spawn } from "node:child_process";
 import http from "node:http";
@@ -251,19 +251,25 @@ console.log("H ok: a wrong password stops the connector with exit code 1 and a m
 
 // I
 await jsm.streams.add({ name: `${stream}_ONE`, subjects: [`one.${run}.a`] });
+await jsm.streams.add({ name: `${stream}_SOME`, subjects: [`some.${run}.*`, `some.${run}.x.dlq`] });
 await jsm.streams.add({ name: `${stream}_WQ`, subjects: [`wq.${run}.>`], retention: "workqueue" });
 c = connector({ STREAM_NAME: `${stream}_ONE`, STREAM_SUBJECTS: `one.${run}.a`, CONSUMER_NAME: "i1", DLQ_ENABLED: "true" });
 let codeI = await Promise.race([c.exited, sleep(15000).then(() => "still running")]);
 if (codeI === "still running") await c.stop();
 assert.equal(codeI, 1, `I: DLQ_ENABLED started although no stream captures the dead-letter subject:\n${c.log()}`);
 assert.match(c.log(), new RegExp(`no stream captures one\\.${run}\\.a\\.dlq`));
+c = connector({ STREAM_NAME: `${stream}_SOME`, STREAM_SUBJECTS: `some.${run}.*`, CONSUMER_NAME: "i3", DLQ_ENABLED: "true" });
+codeI = await Promise.race([c.exited, sleep(15000).then(() => "still running")]);
+if (codeI === "still running") await c.stop();
+assert.equal(codeI, 1, `I: DLQ_ENABLED started although the stream captures only one dead-letter subject:\n${c.log()}`);
+assert.match(c.log(), /does not capture every dead letter of some\.\d+\.\*/);
 c = connector({ STREAM_NAME: `${stream}_WQ`, STREAM_SUBJECTS: `wq.${run}.>`, CONSUMER_NAME: "i2", DLQ_ENABLED: "true" });
 codeI = await Promise.race([c.exited, sleep(15000).then(() => "still running")]);
 if (codeI === "still running") await c.stop();
 assert.equal(codeI, 1, `I: DLQ_ENABLED started on a work-queue stream:\n${c.log()}`);
 assert.match(c.log(), /has workqueue retention, which deletes them/);
 await assert.rejects(jsm.consumers.info(`${stream}_WQ`, "i2"), /not found/, "I: a consumer was created before the refusal");
-console.log("I ok: DLQ_ENABLED refuses to start when no stream captures <subject>.dlq, and on a work-queue stream");
+console.log("I ok: DLQ_ENABLED refuses to start when no stream captures <subject>.dlq, when it captures only some, and on a work-queue stream");
 
 // J
 mode = "upJ";
@@ -275,9 +281,10 @@ await jsm.consumers.delete(stream, "j");
 const codeJ = await Promise.race([c.exited, sleep(60000).then(() => "still running")]);
 if (codeJ === "still running") await c.stop();
 assert.equal(codeJ, 1, `J: the connector kept running after its consumer was deleted:\n${c.log().slice(-600)}`);
+assert.match(c.log(), /fatal: .*consumer/i, `J: the exit does not name the consumer:\n${c.log().slice(-600)}`);
 console.log("J ok: 3/3 records, then the consumer is deleted and the connector exits with code 1");
 
-for (const name of [stream, `${stream}_ONE`, `${stream}_WQ`]) await jsm.streams.delete(name);
+for (const name of [stream, `${stream}_ONE`, `${stream}_SOME`, `${stream}_WQ`]) await jsm.streams.delete(name);
 await nc.close();
 server.closeAllConnections();
 server.close();

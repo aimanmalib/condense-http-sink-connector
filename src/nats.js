@@ -214,23 +214,33 @@ export function connectOptions(nats, authenticators) {
 }
 
 // Errors that waiting will not fix: they need a person (credentials, permissions).
-const permanent = (err) => /authorization|authentication|permission|invalid (jwt|nkey|credentials|seed)|nkeys|unable to parse credentials/i.test(`${err?.name} ${err?.message}`);
+// ("Authentication Timeout" is the server being slow to finish a handshake, not a refusal.)
+const permanent = (err) => {
+  const text = `${err?.name} ${err?.message}`;
+  return !/authentication timeout/i.test(text) && /authorization|authentication|permission|invalid (jwt|nkey|credentials|seed)|nkeys|unable to parse credentials/i.test(text);
+};
+
+// The pattern the dead letters of a subject pattern fall under: its own subjects plus ".dlq"; for a pattern ending in
+// ">" that is the pattern itself (orders.created.dlq is matched by orders.>).
+export const deadLetterPattern = (pattern) => (pattern.endsWith(">") ? pattern : `${pattern}${DLQ_SUFFIX}`);
 
 export async function runNats({ cfg, log, metrics, post, stopping, totals, onStop }) {
   const { connect, credsAuthenticator, jwtAuthenticator, nkeyAuthenticator, tokenAuthenticator, usernamePasswordAuthenticator, headers, nanos } =
     await import("@nats-io/transport-node");
-  const { jetstream, jetstreamManager, AckPolicy } = await import("@nats-io/jetstream");
+  const { jetstream, jetstreamManager, AckPolicy, JetStreamApiError } = await import("@nats-io/jetstream");
   const { nats, sink } = cfg;
   const origin = natsOrigin(nats.stream);
 
   // Retries a start-up step while NATS or the stream is not there yet, up to STARTUP_TIMEOUT_S in total.
   const startedAt = Date.now();
-  async function untilReady(what, fn) {
+  // `final(err)`: errors of this step that waiting cannot fix either.
+  async function untilReady(what, fn, final = () => false) {
     for (;;) {
       try {
         return await fn();
       } catch (err) {
         if (stopping.signal.aborted) throw err;
+        if (final(err)) throw new Error(`${what}: ${err.message}`);
         if (permanent(err)) throw new Error(`${what}: ${err.message} (fix NATS_AUTH_MECHANISM, its credentials or the user's permissions)`);
         const limit = sink.startupTimeoutMs;
         if (limit && Date.now() - startedAt > limit) throw new Error(`${what}: still failing after ${limit / 1000} s: ${err.message}`);
@@ -252,21 +262,27 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals, onSto
     throw new Error(`stream ${nats.stream} (subjects ${(stream.config.subjects || []).join(", ")}) does not capture ${uncovered.join(", ")}: fix STREAM_SUBJECTS or the stream`);
   }
 
+  // What the JetStream API refuses (a setting the server does not accept) is final; only "temporarily unavailable"
+  // (10008), timeouts and a server that is not there yet are waited out.
+  const refused = (err) => err instanceof JetStreamApiError && err.code !== 10008;
+
   // A dead letter is only safe in a stream that keeps it: one that captures <subject>.dlq and has limits retention.
   // (In a work-queue or interest stream the acknowledgement that keeps this connector from sending its own dead letters
   // again would delete them.) Checked now, not when the first bad record arrives.
   if (nats.dlq) {
     for (const wantedSubject of nats.subjects) {
-      const dead = `${sampleSubject(wantedSubject)}${DLQ_SUFFIX}`;
-      let name;
-      try {
-        name = await jsm.streams.find(dead);
-      } catch {
-        throw new Error(`DLQ_ENABLED: no stream captures ${dead}, where a dead letter of ${wantedSubject} would go. Add that subject (or a pattern ending in ">") to a stream with limits retention.`);
+      const dead = deadLetterPattern(wantedSubject);
+      const sample = `${sampleSubject(wantedSubject)}${DLQ_SUFFIX}`;
+      const name = await untilReady(`the stream of ${sample}`, () => jsm.streams.find(sample).catch((err) => (err?.name === "StreamNotFoundError" ? null : Promise.reject(err))), refused);
+      if (!name) {
+        throw new Error(`DLQ_ENABLED: no stream captures ${sample}, where a dead letter of ${wantedSubject} would go. Add "${dead}" to a stream with limits retention.`);
       }
-      const retention = name === nats.stream ? stream.config.retention : (await jsm.streams.info(name)).config.retention;
-      if (retention !== "limits") {
-        throw new Error(`DLQ_ENABLED: stream ${name} would hold the dead letters of ${wantedSubject} but has ${retention} retention, which deletes them. Dead letters need a stream with limits retention.`);
+      const config = name === nats.stream ? stream.config : (await untilReady(`stream ${name}`, () => jsm.streams.info(name), refused)).config;
+      if (!(config.subjects || []).some((subject) => covers(subject, dead))) {
+        throw new Error(`DLQ_ENABLED: stream ${name} (subjects ${(config.subjects || []).join(", ")}) does not capture every dead letter of ${wantedSubject}. Add "${dead}" to it.`);
+      }
+      if (config.retention !== "limits") {
+        throw new Error(`DLQ_ENABLED: stream ${name} would hold the dead letters of ${wantedSubject} but has ${config.retention} retention, which deletes them. Dead letters need a stream with limits retention.`);
       }
     }
   }
@@ -280,10 +296,12 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals, onSto
       if (/not found/i.test(err.message)) return null;
       throw err;
     }),
+    refused,
   );
   if (!existing) {
     await untilReady(`consumer ${nats.consumer}`, () =>
       jsm.consumers.add(nats.stream, { durable_name: nats.consumer, ack_policy: AckPolicy.Explicit, deliver_policy: nats.deliverPolicy, ...wanted }),
+      refused,
     );
     log(`created durable consumer ${nats.consumer} on ${nats.stream} (deliver policy ${nats.deliverPolicy})`);
   } else {
@@ -291,7 +309,7 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals, onSto
       throw new Error(`consumer ${nats.consumer} exists with ack policy "${existing.config.ack_policy}"; this connector needs "explicit". Use another CONSUMER_NAME.`);
     }
     if (existing.config.deliver_subject) throw new Error(`consumer ${nats.consumer} is a push consumer; this connector needs a pull consumer. Use another CONSUMER_NAME.`);
-    await untilReady(`consumer ${nats.consumer}`, () => jsm.consumers.update(nats.stream, nats.consumer, wanted));
+    await untilReady(`consumer ${nats.consumer}`, () => jsm.consumers.update(nats.stream, nats.consumer, wanted), refused);
     log(`using durable consumer ${nats.consumer} on ${nats.stream}; it continues where it stopped (${existing.num_pending} waiting, ${existing.num_ack_pending} unacknowledged)`);
   }
   const consumer = await js.consumers.get(nats.stream, nats.consumer);
@@ -357,7 +375,7 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals, onSto
       if (pushed === "closed") return;
       if (release && pushed === "held" && m.seq <= owed.upTo && --owed.count <= 0) release("all of them are back");
     }
-    if (!stopping.signal.aborted) throw new Error(`consumer ${nats.consumer} stopped delivering (deleted, or the stream is gone)`);
+    if (!stopping.signal.aborted) throw new Error(`consumer ${nats.consumer} stopped delivering (the connection was closed, or the consumer or its stream is gone)`);
   })();
 
   async function toDlq(batch, status) {
@@ -435,7 +453,13 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals, onSto
     await nc.flush().catch(() => undefined);
     // Then hand back what was not delivered, instead of making the next start wait for ACK_WAIT.
     // (nats-server 2.15 returns them as 2, 3, ..., n, 1; the next start sorts what it is owed, see `owed`.)
-    for (const m of inbox.inHand()) m.js.nak();
+    for (const m of inbox.inHand()) {
+      try {
+        m.js.nak();
+      } catch {
+        break; // the connection is closed: the server hands them out again after ACK_WAIT
+      }
+    }
     await nc.drain().catch(() => undefined);
   }
 

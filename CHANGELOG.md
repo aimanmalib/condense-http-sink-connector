@@ -20,16 +20,18 @@ Library connectors are written for it; a connector that only read Kafka did not 
   `PAYLOAD=envelope` sends `{stream, subject, sequence, timestamp, headers, value}`.
 - New end-to-end suite `test/e2e-nats.mjs` (ten steps against a real NATS server) in CI; four mutations of the NATS
   path each fail the step that guards them.
-- `DLQ_ENABLED=true` is checked at start: a stream with limits retention must capture `<subject>.dlq`, otherwise the
-  connector stops with the reason. In a work-queue or interest stream the dead letter would be deleted.
-- Credentials inside `NATS_URL` are refused at start (the client library ignores them); a deleted consumer or stream,
-  or an unexpected error, ends the connector with exit code 1 instead of leaving it idle.
+- `DLQ_ENABLED=true` is checked at start: one stream with limits retention must capture every `<subject>.dlq`,
+  otherwise the connector stops with the reason. In a work-queue or interest stream the dead letter would be deleted.
+- Credentials inside `NATS_URL` are refused at start (the client library ignores them); a deleted consumer, or an
+  unexpected error, ends the connector with exit code 1 instead of leaving it idle.
 - Kafka: delivery does not change. The Kafka code moved from `index.js` to `src/kafka.js`; its unit tests and
   end-to-end steps pass as before. `KAFKA_BOOTSTRAP_SERVERS` and `BATCH_MAX_MESSAGES` are accepted as other names for
-  `KAFKA_BROKERS` and `BATCH_SIZE`. One new refusal: an environment that sets both `KAFKA_BROKERS` and `NATS_URL` must
-  also set `SOURCE=kafka` or `SOURCE=nats`.
-- These points come from an independent review of the NATS path before release (two findings that could lose a dead
-  letter or log a credential, six smaller ones); each has a test.
+  `KAFKA_BROKERS` and `BATCH_SIZE`. Three settings a Kafka deployment could already have are now refused at
+  start: `NATS_URL` next to `KAFKA_BROKERS` without `SOURCE_BROKER=kafka` (or `nats`), an unknown `SOURCE_BROKER`, and
+  `DLQ_ENABLED=true` (use `DLQ_TOPIC`). A stop signal during start-up still leaves the consumer group.
+- The last points come from two independent reviews of the NATS path before release. The start-up refusals and the
+  deleted consumer are end-to-end steps 9 and 10; the settings are unit tests. The handling of an unexpected error in
+  the sending loop and the retries around consumer creation have no test of their own.
 - Not supported on NATS: `NATS_TLS_INSECURE_SKIP_VERIFY` (refused at start). Not done yet: a run inside a Condense
   workspace on the Embedded NATS JetStream Broker.
 
