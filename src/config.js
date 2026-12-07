@@ -28,6 +28,10 @@ function oneOf(env, name, allowed, fallback) {
   return v;
 }
 
+// RFC 9110 field value: visible ASCII, Latin-1 (obs-text), space and tab. new Headers() lets other control characters
+// through, and fetch then refuses every request.
+const FIELD_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+
 // Set by the connector itself; a copy in HTTP_HEADERS would be merged into a broken value or make every request fail.
 const RESERVED_HEADERS = ["content-type", "content-length", "content-encoding", "user-agent", "host", "transfer-encoding", "connection", "x-kafka-source"];
 
@@ -44,6 +48,7 @@ function headers(raw) {
   for (const [k, v] of Object.entries(parsed)) {
     const name = k.toLowerCase();
     if (typeof v !== "string") throw new ConfigError(`HTTP_HEADERS value for "${k}" must be a string`);
+    if (!FIELD_VALUE.test(v)) throw new ConfigError(`HTTP_HEADERS has an invalid header value for "${k}" (control characters, or beyond Latin-1)`);
     if (RESERVED_HEADERS.includes(name)) {
       throw new ConfigError(`HTTP_HEADERS cannot set "${k}"${name === "user-agent" ? " (use HTTP_USER_AGENT)" : ""}`);
     }
@@ -178,10 +183,8 @@ export function loadConfig(env, version = "0.0.0") {
       host: (env.METRICS_HOST || "0.0.0.0").trim(),
     },
   };
-  try {
-    new Headers({ "user-agent": cfg.http.userAgent });
-  } catch {
-    throw new ConfigError("HTTP_USER_AGENT is not a valid header value (printable Latin-1 only)");
+  if (!FIELD_VALUE.test(cfg.http.userAgent)) {
+    throw new ConfigError("HTTP_USER_AGENT is not a valid header value (control characters, or beyond Latin-1)");
   }
   if (cfg.http.hmacSecret && !cfg.http.signatureHeader) {
     throw new ConfigError("HMAC_SECRET is set but SIGNATURE_HEADER is none: requests would be signed into no header");

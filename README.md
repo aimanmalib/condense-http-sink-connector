@@ -84,7 +84,7 @@ In Condense, publish this repository (or your fork) as an **Output Connector** a
 | `HTTP_METHOD` | `POST` | `POST`, `PUT` or `PATCH`. |
 | `HTTP_HEADERS` | none | JSON object of extra headers, e.g. `{"Authorization":"Bearer ..."}`. Never logged. Headers the connector sets itself (table below) are refused here. |
 | `HTTP_USER_AGENT` | `condense-http-sink/<version>` | Override the agent. |
-| `HTTP_TIMEOUT_MS` | `10000` | Per request, including its one retry with a new OAuth token after a 401. A timeout counts as an endpoint problem and is retried. |
+| `HTTP_TIMEOUT_MS` | `10000` | Per request, including its one retry with a new OAuth token after a 401; the token request has its own timer of the same length. A timeout counts as an endpoint problem and is retried. |
 | `HTTP_COMPRESS` | `none` | `gzip` compresses request bodies (`Content-Encoding: gzip`). |
 | `HMAC_SECRET` | none | Signs every request (see [Verifying signatures](#verifying-signatures)). |
 | `SIGNATURE_HEADER` | `x-signature` | Header that carries the signature. `none` is refused while `HMAC_SECRET` is set. |
@@ -214,7 +214,7 @@ Moving the offset commit before the HTTP call makes step 2 fail with records mis
 ## Limits
 
 - Delivery is at-least-once, so an endpoint can see a record twice after a restart or a rebalance (see the idempotency key above).
-- An endpoint that answers `400` or `422` to every record, for example a wrong path or payload format, makes every record a bad record: they are dropped, or copied to `DLQ_TOPIC`. Set up a new endpoint with `ON_REJECT=stop` or a `DLQ_TOPIC`.
+- An endpoint that answers `400` or `422` to every record, for example because it expects another payload format, makes every record a bad record: they are dropped, or copied to `DLQ_TOPIC`. Set up a new endpoint with `ON_REJECT=stop` or a `DLQ_TOPIC`.
 - Kafka deletes records older than the topic's retention whether they were sent or not. If the endpoint stays down longer than that, the connector resumes at the oldest record left with `START_FROM=earliest`, and at the newest with `START_FROM=latest`, skipping the rest. Keep retention longer than the outages you plan for, and use `earliest` when no record may be skipped.
 - Within one partition, records are sent in order, one partition batch at a time (the kafkajs default).
 - One endpoint per connector. Run one connector per endpoint, each with its own `KAFKA_GROUP_ID`.

@@ -8,12 +8,14 @@ Fixes from a fourth independent review, done before the connector was announced.
   or a partition that has not had a 2xx). kafkajs kept the `START_FROM` position of such a partition in memory only, so
   after a restart, a rebalance or kafkajs's own restart after failed retries it looked up `latest` again, and the records
   it had fetched while the endpoint was failing (a wrong token, a 503) were never sent. The connector now commits the
-  offset of the first record of the first batch of every partition, before sending it, after each group join.
-  End-to-end step 5 fails without this.
+  offset of a batch's first record, before sending it, whenever the batch does not continue from the last record done:
+  the first batch after a group join, and after kafkajs moved the position itself (a reset after `OFFSET_OUT_OF_RANGE`).
+  End-to-end step 5 fails without this (measured: 0 of 20 records after the restart).
 - `ON_REJECT=stop` now commits what was delivered before exiting, including records sent just before the bad one in
-  the same batch. Before, it committed nothing (kafkajs commits on that call only when an auto-commit interval is set),
+  the same batch. Before, it committed nothing (kafkajs commits on that call only when an auto-commit interval or
+  threshold is set),
   so every restart sent those records again. End-to-end step 4 now checks this.
-- README Python verifier: a missing `idempotency-key` header (`None`) raised instead of returning `False`. A unit test
+- README Python verifier: a missing `idempotency-key` header (`None`) raised instead of counting as an empty key. A unit test
   now runs the README's Python verifier and checks the example signature with both verifiers.
 - Corrections to the 0.5.0 notes. (1) "Both cases are now unit tests": only the Node verifier was tested; the Python one
   is tested from this release. (2) The 0.4.0 signed text could be split whenever the key **or the body** contained a dot
@@ -21,11 +23,12 @@ Fixes from a fourth independent review, done before the connector was announced.
   (0.4.0 rejected it too); it now uses a split that 0.4.0 accepts.
 - An OAuth access token that cannot be sent in a header is refused without being printed; fetch's own error quoted it,
   and that error was logged.
-- Refused at start: an `HTTP_USER_AGENT` that is not a valid header value, and an `OAUTH2_TOKEN_URL` with a user name or
-  password. Both used to make every request fail.
+- Refused at start: an `HTTP_USER_AGENT` or `HTTP_HEADERS` value with control characters or characters beyond Latin-1, and
+  an `OAUTH2_TOKEN_URL` with a user name or password. All of them used to make every request fail. A request that fetch
+  refuses is logged without quoting the refused value.
 - Retry waits no longer leave an abort listener behind for every 3-second slice.
-- Release workflow: only `vX.Y.Z` tags move `latest`, releases run one at a time, and each image is also tagged without
-  the `v` (`0.5.1`).
+- Release workflow: only `vX.Y.Z` tags move `latest`, releases run one at a time, and each final release is also tagged
+  without the `v` (`0.5.1`).
 - The DLQ and quickstart producers set kafkajs's default partitioner explicitly, which removes its start-up warning
   (same behaviour).
 - README: image tags; offsets of refused records are committed too; what happens when an outage outlives the topic's

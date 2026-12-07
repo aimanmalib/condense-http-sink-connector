@@ -26,7 +26,12 @@ Every picture and number in the README comes from a run, never from hand edits. 
 - Outage chart: `KAFKA_BROKERS=127.0.0.1:9092 node bench/outage.mjs docs/data/outage.csv`, then
   `uv run --with matplotlib python bench/chart_outage.py`, then update the numbers quoted in the README (English and Malay).
 - Throughput table: `KAFKA_BROKERS=127.0.0.1:9092 node bench/throughput.mjs 50000 100,500` (twice; quote the range). The README's
-  numbers had the broker limited to one CPU (`--cpus 1` on the `docker run` above).
+  numbers had the broker limited to one CPU (add `--cpus 1` to the `docker run` above).
 - Quickstart screenshot: the steps at the top of `docs/tools/terminal_png.py`, then update the image's alt text.
 - The example signature in "What a request looks like": `sign("quickstart-secret", body + "\n", "telematics-0-1520-1520", 1796643125000)`
   from `src/sign.js`; the Python verifier in the README must accept it.
+
+## Releases
+
+Raise `version` in `package.json`, add the CHANGELOG entry, then push one tag `vX.Y.Z`. Wait for the release workflow before
+pushing another tag: GitHub keeps one waiting run per concurrency group and cancels it when a third tag arrives.

@@ -598,3 +598,38 @@ test("config: a user agent that is not a valid header value, or a token URL with
   const o = { ...base, OAUTH2_TOKEN_URL: "https://id:pw@auth.example.com/token", OAUTH2_CLIENT_ID: "i", OAUTH2_CLIENT_SECRET: "s" };
   assert.throws(() => loadConfig(o), /OAUTH2_TOKEN_URL/);
 });
+
+test("start positions: committed on the first batch, after a jump or a gap, and after a group join; not when a batch continues", async () => {
+  const { StartPositions } = await import("../src/pin.js");
+  const sp = new StartPositions();
+  assert.equal(sp.needsCommit("t/0", "10"), true, "first batch");
+  sp.committed("t/0", "10");
+  assert.equal(sp.needsCommit("t/0", "10"), false, "the same batch fetched again");
+  sp.done("t/0", "19");
+  assert.equal(sp.needsCommit("t/0", "20"), false, "continues");
+  assert.equal(sp.needsCommit("t/0", "130"), true, "kafkajs reset the position (OFFSET_OUT_OF_RANGE)");
+  assert.equal(sp.needsCommit("t/1", "0"), true, "another partition");
+  sp.done("t/0", "9007199254740993");
+  assert.equal(sp.needsCommit("t/0", "9007199254740994"), false, "offsets beyond 2^53");
+  sp.clear();
+  assert.equal(sp.needsCommit("t/0", "9007199254740994"), true, "after a group join");
+});
+
+test("config: header values with control characters are refused at start (fetch would refuse every request)", () => {
+  assert.throws(() => loadConfig({ ...base, HTTP_USER_AGENT: "sink\u0001" }), /HTTP_USER_AGENT/);
+  assert.throws(() => loadConfig({ ...base, HTTP_USER_AGENT: "sink\u007f" }), /HTTP_USER_AGENT/);
+  assert.throws(() => loadConfig({ ...base, HTTP_HEADERS: '{"X-A":"a\\u001bb"}' }), /invalid header value/);
+  assert.equal(loadConfig({ ...base, HTTP_USER_AGENT: "sink caf\u00e9\t1.0" }).http.userAgent, "sink caf\u00e9\t1.0");
+});
+
+test("httpPoster: a request fetch refuses is logged without quoting the refused value", async () => {
+  const f = async () => {
+    throw new TypeError('Headers.append: "Bearer SECRET\\nX" is an invalid header value.');
+  };
+  const cfg = loadConfig({ ...base, HTTP_URL: "http://127.0.0.1:9/in" });
+  const logs = [];
+  const a = await httpPoster(cfg.http, f, undefined, (l) => logs.push(l))({ body: "{}\n", contentType: "application/x-ndjson" });
+  assert.equal(a.status, 0);
+  assert.ok(!logs.join(" ").includes("SECRET"), logs.join(" "));
+  assert.match(logs[0], /fetch refused to build the request/);
+});

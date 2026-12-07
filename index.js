@@ -9,6 +9,7 @@ import { chunks, recordBytes, sendChunk, RejectedError, StoppingError } from "./
 import { Metrics, serveMetrics } from "./src/metrics.js";
 import { permanentKafkaError } from "./src/startup.js";
 import { waiter } from "./src/wait.js";
+import { StartPositions } from "./src/pin.js";
 
 const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
@@ -45,8 +46,8 @@ async function post(request) {
   return answer;
 }
 const totals = { delivered: 0, rejected: 0 };
-// Partitions whose start position this process has committed since the group last formed (see eachBatch).
-const pinned = new Set();
+// Where each partition's next batch should start; a batch that does not continue from there gets its start committed.
+const starts = new StartPositions();
 
 async function toDlq(messages, status, topic, partition) {
   await producer.send({
@@ -99,13 +100,14 @@ async function main() {
   await consumer.run({
     eachBatchAutoResolve: false,
     eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary, uncommittedOffsets, isRunning, isStale }) => {
-      // A partition with no committed offset starts where START_FROM says, but kafkajs keeps that position in memory only:
-      // after a restart or a rebalance it would look up "latest" again and skip every record it fetched and could not
-      // deliver. Committing the offset of the first record of the first batch, which is not sent yet, pins the position.
+      // kafkajs keeps a start position it looked up itself (START_FROM, or a reset after OFFSET_OUT_OF_RANGE) in memory
+      // only: after a restart or a rebalance it would look it up again and skip every record it fetched and could not
+      // deliver. Committing the offset of the batch's first record, not sent yet, pins the position (src/pin.js).
       const tp = `${batch.topic}/${batch.partition}`;
-      if (!pinned.has(tp) && batch.messages.length) {
-        await commitOffsetsIfNecessary({ topics: [{ topic: batch.topic, partitions: [{ partition: batch.partition, offset: batch.messages[0].offset }] }] });
-        pinned.add(tp);
+      const first = batch.messages[0]?.offset;
+      if (first !== undefined && starts.needsCommit(tp, first)) {
+        await commitOffsetsIfNecessary({ topics: [{ topic: batch.topic, partitions: [{ partition: batch.partition, offset: first }] }] });
+        starts.committed(tp, first);
       }
       const measure = (m) => recordBytes(m, batch.topic, batch.partition, cfg.sink);
       for (const chunk of chunks(batch.messages, cfg.sink.batchSize, cfg.sink.batchMaxBytes, measure)) {
@@ -126,6 +128,7 @@ async function main() {
               totals[outcome] += n;
               metrics.records(batch.topic, outcome === "delivered" ? n : 0, outcome === "rejected" ? n : 0);
               resolveOffset(messages[n - 1].offset);
+              starts.done(tp, messages[n - 1].offset);
             },
           });
         } catch (err) {
@@ -140,6 +143,7 @@ async function main() {
           throw err; // DeliveryError: kafkajs restarts the consumer from the last committed offset
         }
         resolveOffset(chunk[chunk.length - 1].offset); // every request of the chunk was delivered or dropped (onDone did it already)
+        starts.done(tp, chunk[chunk.length - 1].offset);
         await heartbeat();
       }
     },
@@ -159,7 +163,7 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 consumer.on(consumer.events.GROUP_JOIN, () => {
   metrics.up = true;
-  pinned.clear();
+  starts.clear();
 });
 for (const e of [consumer.events.DISCONNECT, consumer.events.STOP]) consumer.on(e, () => (metrics.up = false));
 consumer.on(consumer.events.CRASH, ({ payload }) => {
