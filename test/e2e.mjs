@@ -182,6 +182,7 @@ await sleep(2000);
 const sendF = (from, n) => producer.send({ topic: topicF, messages: Array.from({ length: n }, (_, i) => ({ key: "f", value: JSON.stringify({ seq: from + i }) })) });
 await sendF(3000, 10);
 for (let i = 0; i < 40 && !requests.some((r) => r.mode === "deny-f"); i++) await sleep(250);
+await admin.fetchTopicMetadata({ topics: [topicF] }); // the admin client needs the new topic's leader
 await admin.deleteTopicRecords({ topic: topicF, partitions: [{ partition: 0, offset: "10" }] });
 for (let i = 0; i < 80 && !/Offset out of range/.test(c.log()); i++) await sleep(250);
 assert.ok(/Offset out of range/.test(c.log()), `F: kafkajs never reset the position\n${c.log()}`);
