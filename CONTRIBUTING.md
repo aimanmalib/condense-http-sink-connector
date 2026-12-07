@@ -18,3 +18,14 @@ KAFKA_BROKERS=127.0.0.1:9092 node test/e2e.mjs   # end to end
 
 A change to delivery behaviour needs a test that fails without it. Every value an operator may want to change belongs in
 `src/config.js` and the configuration table in the README.
+
+## README images and numbers
+
+Every picture and number in the README comes from a run, never from hand edits. After a change that affects them, run them again:
+
+- Outage chart: `KAFKA_BROKERS=127.0.0.1:9092 node bench/outage.mjs docs/data/outage.csv`, then
+  `uv run --with matplotlib python bench/chart_outage.py`, then update the numbers quoted in the README (English and Malay).
+- Throughput table: `KAFKA_BROKERS=127.0.0.1:9092 node bench/throughput.mjs 50000 100,500` (twice; quote the range).
+- Quickstart screenshot: the steps at the top of `docs/tools/terminal_png.py`, then update the image's alt text.
+- The example signature in "What a request looks like": `sign("quickstart-secret", body + "\n", "telematics-0-1520-1520", 1796643125000)`
+  from `src/sign.js`; the Python verifier in the README must accept it.
