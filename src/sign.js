@@ -1,12 +1,14 @@
 // Webhook-style request signature:
-//   <header>: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<idempotency key>." + <body bytes as sent>)>
+//   <header>: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>." + hex SHA-256(idempotency key) + "." + <body bytes as sent>)>
 // The signed bytes are the request body exactly as it goes over the wire (gzip bytes when HTTP_COMPRESS=gzip), so a
-// receiver checks the signature BEFORE decompressing anything from an unknown sender. The idempotency key is signed too
-// (empty when IDEMPOTENCY_HEADER=none), so a captured body cannot be replayed under a new key. Receivers reject old `t`.
-import { createHmac, timingSafeEqual } from "node:crypto";
+// receiver checks the signature BEFORE decompressing anything from an unknown sender. The idempotency key is bound by its
+// SHA-256 (always 64 hex characters, empty key included), so the signed text splits only one way: a captured request
+// cannot be replayed under a different key, even when keys contain dots (topic names often do). Receivers reject old `t`.
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
 function mac(secret, t, key, body) {
-  return createHmac("sha256", secret).update(`${t}.${key || ""}.`).update(body).digest("hex");
+  const k = createHash("sha256").update(key || "").digest("hex");
+  return createHmac("sha256", secret).update(`${t}.${k}.`).update(body).digest("hex");
 }
 
 export function sign(secret, body, key = "", now = Date.now()) {
@@ -23,8 +25,8 @@ export function verify(secret, body, header, { key = "", toleranceS = 300, now =
     const i = p.indexOf("=");
     if (i > 0) parts[p.slice(0, i).trim()] = p.slice(i + 1).trim();
   }
+  if (!/^[0-9]{1,12}$/.test(parts.t || "") || !/^[0-9a-f]{64}$/.test(parts.v1 || "")) return false;
   const t = Number(parts.t);
-  if (!Number.isInteger(t) || !/^[0-9a-f]{64}$/.test(parts.v1 || "")) return false;
   if (Math.abs(Math.floor(now / 1000) - t) > toleranceS) return false;
   return timingSafeEqual(Buffer.from(mac(secret, t, key, body)), Buffer.from(parts.v1));
 }

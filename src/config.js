@@ -147,7 +147,7 @@ export function loadConfig(env, version = "0.0.0") {
       userAgent: (env.HTTP_USER_AGENT || "").trim() || `condense-http-sink/${version}`,
       timeoutMs: int(env, "HTTP_TIMEOUT_MS", 10000, 100),
       compress: oneOf(env, "HTTP_COMPRESS", ["none", "gzip"], "none"),
-      // Webhook-style signature: `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">` (src/sign.js).
+      // Webhook-style signature over the timestamp, the idempotency key and the bytes sent (scheme in src/sign.js).
       hmacSecret: env.HMAC_SECRET || "",
       signatureHeader: headerName(env, "SIGNATURE_HEADER", "x-signature"),
       // Same records -> same key, so an endpoint can drop the copies that at-least-once delivery may send.

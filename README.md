@@ -9,9 +9,9 @@
 <a href="#quick-start">Quick start</a> · <a href="#configuration">Configuration</a> · <a href="#limits">Limits</a> · <a href="#bahasa-melayu">Bahasa Melayu</a><br>
 Built in Malaysia by <a href="https://aimanmalib.com">Aiman Malib</a> · <a href="https://sasateguh.com">Sasa Teguh</a></p>
 
-A Kafka consumer for [Condense](https://www.condense.io) pipelines, and any other Kafka cluster, that sends records to a webhook, a REST API or a dashboard's ingest route. In the drill below the endpoint answered 503 for 20 seconds while 100 records a second kept arriving: all 5,960 records written were accepted, the backlog cleared within 4 seconds of the endpoint coming back, and none was skipped. It signs requests, adds idempotency keys, speaks OAuth 2.0, and exposes Prometheus metrics. Each number on this page comes from a test or a measurement in this repository.
+A Kafka consumer for [Condense](https://www.condense.io) pipelines, and any other Kafka cluster, that sends records to a webhook, a REST API or a dashboard's ingest route. In the drill below the endpoint answered 503 for 20 seconds while 100 records a second kept arriving: all 5,950 records written were accepted, the backlog cleared 4.5 seconds after the endpoint came back, and none was skipped. It signs requests, adds idempotency keys, speaks OAuth 2.0, and exposes Prometheus metrics. Each number on this page comes from a test or a measurement in this repository.
 
-<p align="center"><img src="docs/images/outage-recovery.png" width="720" alt="Chart: records written to Kafka and records accepted by the endpoint over 60 seconds. During a 20-second 503 outage the accepted line stays flat, then jumps back to the written line within 4 seconds of recovery; 5,960 written, 5,960 accepted."></p>
+<p align="center"><img src="docs/images/outage-recovery.png" width="720" alt="Chart: records written to Kafka and records accepted by the endpoint over 60 seconds. During a 20-second 503 outage the accepted line stays flat, then jumps back to the written line 4.5 seconds after recovery; 5,950 written, 5,950 accepted."></p>
 
 <p align="center"><sub>Measured with <a href="bench/outage.mjs"><code>bench/outage.mjs</code></a> on a local Kafka broker; raw samples in <a href="docs/data/outage.csv"><code>docs/data/outage.csv</code></a>.</sub></p>
 
@@ -45,7 +45,7 @@ docker compose up --build
 
 This starts Kafka, a producer writing telematics records for five trucks, the connector, and a receiver that checks every signature. A real run:
 
-<p align="center"><img src="docs/images/quickstart.png" width="720" alt="Terminal output of the quickstart: the connector waits for the telematics topic, then sends; the receiver prints batches with signature ok and idempotency keys; the metrics endpoint shows 40 records delivered in 13 requests, all HTTP 200."></p>
+<p align="center"><img src="docs/images/quickstart.png" width="720" alt="Terminal output of the quickstart: the connector waits for the telematics topic, then sends; the receiver prints batches with signature ok and idempotency keys; the metrics endpoint shows 42 records delivered in 19 requests, all HTTP 200."></p>
 
 Metrics are on http://localhost:9464/metrics. Stop with Ctrl+C, then `docker compose down`.
 
@@ -116,10 +116,10 @@ Values that are JSON are sent as written. Other text is sent as a JSON string in
 ```http
 POST /ingest HTTP/1.1
 content-type: application/x-ndjson
-user-agent: condense-http-sink/0.4.0
+user-agent: condense-http-sink/0.5.0
 idempotency-key: telematics-0-1520-1520
 x-kafka-source: telematics/0/1520-1520
-x-signature: t=1796643125,v1=707c564aeb7cf07ac8f04145ce1fe5cd51a3b34a8cf574e6d77c95fa41b0c5d3
+x-signature: t=1796643125,v1=9a0899ce798efbe49f8e2050a4ca901342a2fb823c4b17e91779fde2c4f371fe
 
 {"vehicleId":"20101090","timestamp":1796643125,"location":{"lat":-75.0981,"lon":83.321},"speed":44.65,"rpm":1456,"fuelLevel":52.74,"engineTemp":90,"tirePressure":{"frontLeft":31.5,"frontRight":31.02,"rearLeft":34.98,"rearRight":32.91},"ignition":"on"}
 ```
@@ -131,14 +131,14 @@ x-signature: t=1796643125,v1=707c564aeb7cf07ac8f04145ce1fe5cd51a3b34a8cf574e6d77
 | `authorization` | OAuth 2.0 is on | `Bearer <token>`, fetched again once when the endpoint answers 401 |
 | `idempotency-key` | unless `IDEMPOTENCY_HEADER=none` | `<topic>-<partition>-<first offset>-<last offset>` |
 | `x-kafka-source` | always | `<topic>/<partition>/<first offset>-<last offset>` |
-| `x-signature` | `HMAC_SECRET` is set | `t=<unix seconds>,v1=<hex HMAC-SHA256 of t, key and body>` |
+| `x-signature` | `HMAC_SECRET` is set | `t=<unix seconds>,v1=<hex HMAC-SHA256 of t, SHA-256 of the key, and body>` |
 | `content-encoding` | `HTTP_COMPRESS=gzip` | `gzip` |
 
 The idempotency key is the same on every retry of a request, which covers the usual duplicate: the endpoint processed a request but its answer timed out. After a restart a batch can start at the same offset and end at a different one, so endpoints that must never see a record twice should dedupe per record: use `BODY_FORMAT=single`, where the key is one offset, or the `envelope` payload's `topic`/`partition`/`offset`.
 
 ## Verifying signatures
 
-The signature is an HMAC-SHA256 over `<t>.<key>.` followed by the request body **exactly as received**: the gzip bytes when `HTTP_COMPRESS=gzip`, and `<key>` the `idempotency-key` header value (empty when `IDEMPOTENCY_HEADER=none`). Check it before decompressing or parsing anything, reject requests whose `t` is more than a few minutes old, and cap the size you are willing to inflate. The example request above verifies with secret `quickstart-secret`.
+The signature is an HMAC-SHA256 over `<t>.<sha256(key)>.` followed by the request body **exactly as received**: the gzip bytes when `HTTP_COMPRESS=gzip`. `<sha256(key)>` is the hex SHA-256 of the `idempotency-key` header value (of the empty string when `IDEMPOTENCY_HEADER=none`); its fixed length means the signed text can only be split one way, even when topic names contain dots. Check it before decompressing or parsing anything, reject requests whose `t` is more than a few minutes old, and cap the size you are willing to inflate. The example request above verifies with secret `quickstart-secret`.
 
 Node (the same function the tests and the quickstart receiver use):
 
@@ -156,11 +156,12 @@ import hashlib, hmac, re, time
 def verify(secret: str, raw_body: bytes, header: str | None, key: str = "", tolerance_s: int = 300) -> bool:
     parts = dict(p.split("=", 1) for p in (header or "").split(",") if "=" in p)
     t, v1 = parts.get("t", ""), parts.get("v1", "")
-    if not t.isdigit() or not re.fullmatch(r"[0-9a-f]{64}", v1):
+    if not re.fullmatch(r"[0-9]{1,12}", t) or not re.fullmatch(r"[0-9a-f]{64}", v1):
         return False
     if abs(time.time() - int(t)) > tolerance_s:
         return False
-    expected = hmac.new(secret.encode(), f"{t}.{key}.".encode() + raw_body, hashlib.sha256).hexdigest()
+    k = hashlib.sha256(key.encode()).hexdigest()
+    expected = hmac.new(secret.encode(), f"{t}.{k}.".encode() + raw_body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, v1)
 ```
 
@@ -219,7 +220,7 @@ Moving the offset commit before the HTTP call makes step 2 fail with records mis
 
 Connector ini membaca topik Kafka dan menghantar rekodnya ke endpoint HTTP: webhook, REST API atau laluan ingest papan pemuka. Ia dibina untuk saluran [Condense](https://www.condense.io), dan berjalan atas mana-mana kluster Kafka.
 
-- **Tiada rekod hilang.** Offset hanya di-commit selepas endpoint menjawab 2xx. Bila endpoint jatuh atau tersalah tetapan (tiada jawapan, redirect, 401, 403, 404, 413, 429, 5xx), connector terus mencuba semula dan tidak melangkau apa-apa. Dalam ujian di atas, endpoint menjawab 503 selama 20 saat: kesemua 5,960 rekod tetap diterima.
+- **Tiada rekod hilang.** Offset hanya di-commit selepas endpoint menjawab 2xx. Bila endpoint jatuh atau tersalah tetapan (tiada jawapan, redirect, 401, 403, 404, 413, 429, 5xx), connector terus mencuba semula dan tidak melangkau apa-apa. Dalam ujian di atas, endpoint menjawab 503 selama 20 saat: kesemua 5,950 rekod tetap diterima.
 - **Rekod rosak tidak menyekat aliran.** Hanya 400 dan 422 dikira rekod rosak. Batch yang ditolak dihantar semula satu demi satu, jadi hanya rekod rosak yang dibuang atau disalin ke topik DLQ.
 - **Penerima boleh percaya dan menapis pendua.** Tandatangan HMAC-SHA256 atas bait yang dihantar dan idempotency key (contoh pengesah Node dan Python di atas), `Idempotency-Key` pada setiap request, OAuth 2.0 client credentials.
 - **Mudah dipantau.** `/metrics` Prometheus dan `/healthz`.

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0
+
+Fixes from a third independent review. **The signature scheme changed again**: receivers built for 0.4 must update.
+
+- Corrects two claims made for 0.4.0. (1) "A captured request cannot be replayed under a new key" was not true: the signed text
+  `<t>.<key>.<body>` could be split more than one way when the key contained dots (topic names often do), so bytes could be
+  moved between key and body. The key is now bound by its SHA-256: `HMAC(t + "." + sha256(key) + "." + body)`. (2) "The Python
+  verifier no longer raises" was not true: `"²".isdigit()` is true in Python, so `int(t)` raised. It now accepts only ASCII digits.
+  Both cases are now unit tests, and the replay test fails against the 0.4.0 signer.
+- `latest` image tag: pre-release tags (`v1.0.0-rc1`) never move it, and `v1.0.0` now sorts above `v1.0.0-rc1`.
+- Metrics: a 401 followed by a network error counts as two requests; a failed token request counts as none.
+- `ILLEGAL_SASL_STATE` is treated as recoverable again (kafkajs reconnects), so it no longer stops start-up.
+
 ## 0.4.0
 
 Fixes from an independent review of 0.2 and 0.3. **The signature scheme changed**: receivers built for 0.2 or 0.3 must update.

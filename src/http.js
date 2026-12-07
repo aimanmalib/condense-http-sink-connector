@@ -1,6 +1,6 @@
 // HTTP client for the sink. Resolves to {status, retryAfterMs, ms, attempts}; status 0 means the request never got an
-// answer (DNS, refused, timeout, shutdown) and the reason is logged. `attempts` = one {status, ms} per HTTP request made
-// (two when an OAuth token was refreshed after a 401), for the metrics. Redirects are not followed: fetch would turn a
+// answer (DNS, refused, timeout, shutdown) and the reason is logged. `attempts` = one {status, ms} per HTTP request sent
+// (two when an OAuth token was refreshed after a 401; none when only the token request failed), for the metrics. Redirects are not followed: fetch would turn a
 // redirected POST into a GET without the body, and a 200 to that GET would count as delivered.
 import { gzipSync } from "node:zlib";
 import { sign } from "./sign.js";
@@ -42,11 +42,17 @@ export function httpPoster(http, fetchImpl = globalThis.fetch, stopSignal = unde
         token = await tokens.get({ failed: failedToken });
         headers.authorization = `Bearer ${token}`;
       }
+      // Every HTTP request actually sent is recorded once, answered or not; a failed token fetch sends nothing.
       const t0 = performance.now();
-      const res = await fetchImpl(http.url, { method: http.method, headers, body: sent, redirect: "manual", signal });
-      await res.arrayBuffer().catch(() => undefined); // drain so the connection can be reused
-      attempts.push({ status: res.status, ms: performance.now() - t0 });
-      return { res, token };
+      let status = 0;
+      try {
+        const res = await fetchImpl(http.url, { method: http.method, headers, body: sent, redirect: "manual", signal });
+        status = res.status;
+        await res.arrayBuffer().catch(() => undefined); // drain so the connection can be reused
+        return { res, token };
+      } finally {
+        attempts.push({ status, ms: performance.now() - t0 });
+      }
     };
     try {
       let { res, token } = await send(undefined);
@@ -59,7 +65,6 @@ export function httpPoster(http, fetchImpl = globalThis.fetch, stopSignal = unde
         const why = err instanceof TokenError ? err.message : `${err.name}: ${err.cause?.code || err.cause?.message || err.message}`;
         log(`request to ${http.safeUrl} got no answer (${why})`);
       }
-      if (!attempts.length || err instanceof TokenError) attempts.push({ status: 0, ms: performance.now() - started });
       return { status: 0, retryAfterMs: 0, ms: performance.now() - started, attempts };
     }
   };

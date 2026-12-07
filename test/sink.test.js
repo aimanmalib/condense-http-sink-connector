@@ -487,3 +487,45 @@ test("metrics: an OAuth retry after 401 counts as two requests; port in use is a
     server.close();
   }
 });
+
+test("sign/verify: keys with dots cannot be shifted into the body (replay probe from the 0.4.0 review)", () => {
+  const now = 1_800_000_000_000;
+  const body = Buffer.from('{"speed":44.65}\n{"speed":50}\n');
+  const h = sign("s", body, "orders.eu-0-5-6", now);
+  assert.equal(verify("s", body, h, { key: "orders.eu-0-5-6", now }), true);
+  // the 0.4.0 attack: move bytes of the body into the key
+  assert.equal(verify("s", Buffer.from('65}\n{"speed":50}\n'), h, { key: 'orders.eu-0-5-6.{"speed":44', now }), false);
+  // and the other way round
+  assert.equal(verify("s", Buffer.from('6.{"speed":44.65}\n{"speed":50}\n'), h, { key: "orders.eu-0-5", now }), false);
+  for (const t of ["²", "1e9", "-1", "1".repeat(13), " 1800000000"]) {
+    assert.equal(verify("s", body, `t=${t},v1=${"a".repeat(64)}`, { key: "k", now }), false, t);
+  }
+});
+
+test("metrics attempts: 401 then a network error = two requests sent; a failed token fetch = none", async () => {
+  let calls = 0;
+  const fakeFetch = async (url) => {
+    if (String(url).endsWith("/token")) {
+      return new Response(JSON.stringify({ access_token: `t${calls}`, expires_in: 3600 }), { status: 200 });
+    }
+    calls++;
+    if (calls === 1) return new Response("", { status: 401 });
+    throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+  };
+  const cfg = loadConfig({ ...base, HTTP_URL: "http://x/in", OAUTH2_TOKEN_URL: "http://x/token", OAUTH2_CLIENT_ID: "i", OAUTH2_CLIENT_SECRET: "s" });
+  const logs = [];
+  const a = await httpPoster(cfg.http, fakeFetch, undefined, (l) => logs.push(l))({ body: "{}\n", contentType: "application/x-ndjson" });
+  assert.equal(a.status, 0);
+  assert.deepEqual(a.attempts.map((x) => x.status), [401, 0]);
+  assert.match(logs[0], /got no answer \(TypeError: ECONNRESET\)/);
+
+  const noToken = async (url) => (String(url).endsWith("/token") ? new Response("{}", { status: 500 }) : new Response("", { status: 200 }));
+  const b = await httpPoster(cfg.http, noToken, undefined, () => {})({ body: "{}\n", contentType: "application/x-ndjson" });
+  assert.deepEqual([b.status, b.attempts.length], [0, 0]);
+});
+
+test("startup: ILLEGAL_SASL_STATE is recoverable (kafkajs reconnects), so start-up keeps waiting", async () => {
+  const { permanentKafkaError } = await import("../src/startup.js");
+  const { KafkaJSProtocolError } = (await import("kafkajs")).default ?? (await import("kafkajs"));
+  assert.equal(permanentKafkaError(new KafkaJSProtocolError({ type: "ILLEGAL_SASL_STATE", code: 34, retriable: false, message: "x" })), false);
+});

@@ -1,7 +1,7 @@
 {
   "name": "condense-http-sink-connector",
-  "version": "0.4.0",
-  "description": "Condense connector that reads Kafka topics and sends the records to an HTTP endpoint",
+  "version": "0.5.0",
+  "description": "Condense connector that sends Kafka records to any HTTP endpoint without losing them when it goes down, with signed requests, idempotency keys, OAuth 2.0 and Prometheus metrics",
   "main": "index.js",
   "type": "module",
   "scripts": {
