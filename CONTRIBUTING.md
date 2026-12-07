@@ -23,6 +23,18 @@ NATS_URL=nats://127.0.0.1:4222 node test/e2e-nats.mjs
 A change to delivery behaviour needs a test that fails without it. Every value an operator may want to change belongs in
 `src/config.js` and the configuration table in the README.
 
+## Mutation checks for the NATS path
+
+The README says which end-to-end step fails when a guarantee is removed. After a change to `src/nats.js`, check that it is
+still true: apply one line, run `node test/e2e-nats.mjs`, expect the step named, and `git checkout src/nats.js`.
+
+| Remove | With | Step that must fail |
+|---|---|---|
+| acknowledge only after 2xx | `sed -i "s\|      const pushed = await inbox.push(toMessage(m));\|      m.ack(); const pushed = await inbox.push(toMessage(m));\|" src/nats.js` | 1 (A) |
+| the in-progress signal | `sed -i "s\|for (const m of inbox.inHand()) m.js.working();\|void 0;\|" src/nats.js` | 3 (C) |
+| skipping dead letters | `sed -i "s\|if (nats.dlq \&\& m.subject.endsWith(DLQ_SUFFIX)) {\|if (false) {\|" src/nats.js` | 4 (D) |
+| waiting for the previous run's messages | `sed -i "s\|    inbox.hold();\|    release = null;\|" src/nats.js` | 2 (B) |
+
 ## README images and numbers
 
 Every picture and number in the README comes from a run, never from hand edits. After a change that affects them, run them again:
