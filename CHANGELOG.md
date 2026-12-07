@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- README: links to condense-http-source-connector, the connector for the other direction.
 - The error text a token endpoint sends is quoted as JSON in the log, so a line break in it cannot start a new log line.
 
 ## 0.6.0
