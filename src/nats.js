@@ -351,9 +351,12 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
     clearInterval(working);
     clearInterval(report);
     inbox.close();
-    // Hand back what was not delivered at once, oldest first, instead of making the next start wait for ACK_WAIT.
+    // First stop asking for messages and let the server know: a message handed back while a request for more is still
+    // open would be delivered straight back to this process, which is leaving.
+    await messages.close().catch(() => undefined);
+    await nc.flush().catch(() => undefined);
+    // Then hand back what was not delivered, oldest first, instead of making the next start wait for ACK_WAIT.
     for (const m of inbox.inHand().sort((a, b) => a.seq - b.seq)) m.js.nak();
-    messages.stop();
     await nc.drain().catch(() => undefined);
   }
 
