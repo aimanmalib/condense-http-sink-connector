@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The error text a token endpoint sends is quoted as JSON in the log, so a line break in it cannot start a new log line.
+
 ## 0.6.0
 
 The connector now reads from NATS JetStream as well as Kafka. Condense 3.0 embeds a NATS JetStream broker and its

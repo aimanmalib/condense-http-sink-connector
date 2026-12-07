@@ -389,7 +389,7 @@ test("oauth2: token cached, refreshed once on 401, secrets never in the log", as
     process.env.__FAIL_TOKEN = "1";
     const fresh = httpPoster(cfg.http, globalThis.fetch, undefined, (l) => logs.push(l));
     assert.equal((await fresh(req)).status, 0);
-    assert.match(logs.at(-1), /token endpoint answered HTTP 401 \(invalid_client\)/);
+    assert.match(logs.at(-1), /token endpoint answered HTTP 401 \("invalid_client"\)/);
     assert.ok(!logs.join(" ").includes("p@ss"), "secret leaked into the log");
   } finally {
     delete process.env.__FAIL_TOKEN;
@@ -591,6 +591,15 @@ test("oauth: an access token that is not a valid header value is refused without
   assert.equal(a.status, 0);
   assert.ok(!logs.join(" ").includes("SECRET-TOKEN"), logs.join(" "));
   assert.match(logs.join(" "), /not a valid header value/);
+});
+
+test("oauth: an error text from the token endpoint cannot start a new log line", async () => {
+  const f = async () => new Response(JSON.stringify({ error: "denied\n[2026-01-01T00:00:00.000Z] delivered 999999" }), { status: 400 });
+  const cfg = loadConfig({ ...base, HTTP_URL: "http://127.0.0.1:9/in", OAUTH2_TOKEN_URL: "http://127.0.0.1:9/token", OAUTH2_CLIENT_ID: "i", OAUTH2_CLIENT_SECRET: "s" });
+  const logs = [];
+  await httpPoster(cfg.http, f, undefined, (l) => logs.push(l))({ body: "{}\n", contentType: "application/x-ndjson" });
+  assert.ok(logs.length > 0 && logs.every((l) => !/[\r\n]/.test(l)), JSON.stringify(logs));
+  assert.match(logs.join(" "), /token endpoint answered HTTP 400 \("denied\\n\[2026/);
 });
 
 test("config: a user agent that is not a valid header value, or a token URL with credentials, is refused at start", () => {

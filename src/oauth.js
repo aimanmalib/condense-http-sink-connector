@@ -50,8 +50,9 @@ export class TokenSource {
       throw new TokenError(`token endpoint did not answer (${err.cause?.code || err.name})`);
     }
     const body = await res.json().catch(() => ({}));
+    // The endpoint's own error text is quoted as JSON: a line break in it cannot start a new log line.
     if (!res.ok || typeof body.access_token !== "string") {
-      throw new TokenError(`token endpoint answered HTTP ${res.status}${typeof body.error === "string" ? ` (${body.error.slice(0, 60)})` : ""}`);
+      throw new TokenError(`token endpoint answered HTTP ${res.status}${typeof body.error === "string" ? ` (${JSON.stringify(body.error.slice(0, 60))})` : ""}`);
     }
     // fetch would refuse such a token and quote it in its error message, which would end up in the log.
     if (!/^[\x21-\x7e]+$/.test(body.access_token)) throw new TokenError("token endpoint answered an access token that is not a valid header value");
