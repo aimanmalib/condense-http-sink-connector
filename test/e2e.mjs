@@ -135,7 +135,8 @@ const goodD = (m) => requests.filter((r) => r.mode === m && /"seq":"G[123]"/.tes
 assert.ok(goodD("stop") >= 3, `D: the good records were not sent before the stop\n${c.log()}`);
 mode = "after-stop";
 c = connector({});
-for (let i = 0; i < 40 && !requests.some((r) => r.mode === "after-stop" && r.body.includes("POISON")); i++) await sleep(250);
+// The stopped connector exited without leaving its group, so the new one waits for the session timeout (30 s) first.
+for (let i = 0; i < 200 && !requests.some((r) => r.mode === "after-stop" && r.body.includes("POISON")); i++) await sleep(250);
 await sleep(500);
 const { out: logD } = await c.stop();
 assert.ok(requests.some((r) => r.mode === "after-stop" && r.body.includes("POISON")), `D: the restart never reached the poison record\n${logD}`);
