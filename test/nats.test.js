@@ -123,7 +123,7 @@ test("Inbox.take with a wait collects what arrives meanwhile and returns early w
   assert.ok(Date.now() - t1 >= 50, "a batch that is not full waits BATCH_MAX_WAIT");
 });
 
-test("Inbox.push waits while the inbox is full, so an endpoint that is down cannot fill the memory", async () => {
+test("Inbox.push waits while the inbox is full", async () => {
   const inbox = new Inbox(2);
   await inbox.push(toMessage(jsMsg(1, "x")));
   await inbox.push(toMessage(jsMsg(2, "x")));
@@ -261,7 +261,7 @@ test("settings that cannot work are refused at start, naming the variable", () =
     [{ ACK_WAIT: "soon" }, /ACK_WAIT must be a duration/],
     [{ ACK_WAIT: "200ms" }, /ACK_WAIT must be at least 1000 ms/],
     [{ NATS_DELIVER_POLICY: "earliest" }, /NATS_DELIVER_POLICY must be one of all, last, new/],
-    [{ BATCH_SIZE: "500", MAX_ACK_PENDING: "600" }, /MAX_ACK_PENDING must be at least 3 x BATCH_SIZE/],
+    [{ BATCH_SIZE: "500", MAX_ACK_PENDING: "400" }, /MAX_ACK_PENDING must be at least BATCH_SIZE/],
     [{ DLQ_TOPIC: "dead" }, /DLQ_TOPIC is a Kafka setting; with NATS_URL use DLQ_ENABLED=true/],
     [{ START_FROM: "earliest" }, /use NATS_DELIVER_POLICY/],
     [{ INPUT_TOPICS: "t" }, /use STREAM_NAME and STREAM_SUBJECTS/],

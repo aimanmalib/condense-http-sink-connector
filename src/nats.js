@@ -82,7 +82,7 @@ export function dlqHeaders(message, stream, consumer, status) {
 }
 
 // Messages the server has handed over and that are not finished with yet, in arrival order.
-//   push()  waits while `cap` messages are queued, so an endpoint that is down cannot fill the memory;
+//   push()  waits while `cap` messages are queued (a second bound; the consumer's MAX_ACK_PENDING is the first);
 //   take()  waits for the first message, then returns up to `max` of what is queued;
 //   done()  forgets a message once it was acknowledged or terminated.
 // JetStream delivers a message again when its acknowledgement did not arrive in time. A copy of a message that is
@@ -246,7 +246,10 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
   }
   const consumer = await js.consumers.get(nats.stream, nats.consumer);
 
-  const inbox = new Inbox(sink.batchSize);
+  // The reader takes every message the server hands over at once, so each one is known here: kept alive while it waits
+  // and handed back on shutdown. What bounds the memory is the consumer's MAX_ACK_PENDING: the server stops delivering
+  // when that many messages are unacknowledged.
+  const inbox = new Inbox(nats.maxAckPending);
   let skipped = 0;
   const messages = await consumer.consume({ max_messages: sink.batchSize, expires: 30000 });
   metrics.up = true;
@@ -272,7 +275,7 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
     }
   })().catch(() => undefined);
 
-  // Reader: moves messages from the server into the inbox, pausing while the inbox is full.
+  // Reader: moves messages from the server into the inbox.
   const reader = (async () => {
     for await (const m of messages) {
       // A dead letter this connector wrote itself comes back when the consumer's subjects capture it (orders.> also

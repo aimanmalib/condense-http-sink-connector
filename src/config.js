@@ -95,7 +95,7 @@ function nats(env, servers, batchSize) {
 
   const ackWaitMs = duration(env, "ACK_WAIT", 60000, 1000);
   const maxAckPending = int(env, "MAX_ACK_PENDING", Math.max(1000, 4 * batchSize), 1);
-  if (maxAckPending < 3 * batchSize) throw new ConfigError(`MAX_ACK_PENDING must be at least 3 x BATCH_SIZE (${3 * batchSize}): up to three batches are in hand at once`);
+  if (maxAckPending < batchSize) throw new ConfigError(`MAX_ACK_PENDING must be at least BATCH_SIZE (${batchSize}), or a batch could never fill`);
   return {
     servers,
     // Logs never show credentials embedded in a URL.
