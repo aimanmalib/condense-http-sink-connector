@@ -9,9 +9,9 @@
 <a href="#quick-start">Quick start</a> · <a href="#configuration">Configuration</a> · <a href="#limits">Limits</a> · <a href="#bahasa-melayu">Bahasa Melayu</a><br>
 Built in Malaysia by <a href="https://aimanmalib.com">Aiman Malib</a> · <a href="https://sasateguh.com">Sasa Teguh</a></p>
 
-A Kafka consumer for [Condense](https://www.condense.io) pipelines, and any other Kafka cluster, that sends records to a webhook, a REST API or a dashboard's ingest route. In the drill below the endpoint answered 503 for 20 seconds while 100 records a second kept arriving: all 5,990 records written were accepted, the backlog cleared 3.5 seconds after the endpoint came back, and none was skipped. It signs requests, adds idempotency keys, speaks OAuth 2.0, and exposes Prometheus metrics. Each number on this page comes from a test or a measurement in this repository.
+A Kafka consumer for [Condense](https://www.condense.io) pipelines, and any other Kafka cluster, that sends records to a webhook, a REST API or a dashboard's ingest route. In the drill below the endpoint answered 503 for 20 seconds while 100 records a second kept arriving: all 5,990 records written were accepted, the backlog cleared 4.0 seconds after the endpoint came back, and none was skipped. It signs requests, adds idempotency keys, speaks OAuth 2.0, and exposes Prometheus metrics. Each number on this page comes from a test or a measurement in this repository.
 
-<p align="center"><img src="docs/images/outage-recovery.png" width="720" alt="Chart: records written to Kafka and records accepted by the endpoint over 60 seconds. During a 20-second 503 outage the accepted line stays flat, then jumps back to the written line 3.5 seconds after recovery; 5,990 written, 5,990 accepted."></p>
+<p align="center"><img src="docs/images/outage-recovery.png" width="720" alt="Chart: records written to Kafka and records accepted by the endpoint over 60 seconds. During a 20-second 503 outage the accepted line stays flat, then jumps back to the written line 4.0 seconds after recovery; 5,990 written, 5,990 accepted."></p>
 
 <p align="center"><sub>Measured with <a href="bench/outage.mjs"><code>bench/outage.mjs</code></a> on a local Kafka broker; raw samples in <a href="docs/data/outage.csv"><code>docs/data/outage.csv</code></a>.</sub></p>
 
