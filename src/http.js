@@ -1,6 +1,7 @@
-// HTTP client for the sink. Resolves to {status, retryAfterMs, ms}; status 0 means the request never got an answer (DNS,
-// refused, timeout, shutdown). Redirects are not followed: fetch would turn a redirected POST into a GET without the body,
-// and a 200 to that GET would count as delivered. A 3xx is returned as is and treated as a broken endpoint.
+// HTTP client for the sink. Resolves to {status, retryAfterMs, ms, attempts}; status 0 means the request never got an
+// answer (DNS, refused, timeout, shutdown) and the reason is logged. `attempts` = one {status, ms} per HTTP request made
+// (two when an OAuth token was refreshed after a 401), for the metrics. Redirects are not followed: fetch would turn a
+// redirected POST into a GET without the body, and a 200 to that GET would count as delivered.
 import { gzipSync } from "node:zlib";
 import { sign } from "./sign.js";
 import { TokenSource, TokenError } from "./oauth.js";
@@ -14,38 +15,52 @@ export function retryAfterMs(value, now = Date.now()) {
   return Number.isNaN(at) ? 0 : Math.max(0, at - now);
 }
 
-export function requestHeaders(http, request, now = Date.now()) {
+// Headers for one request. `sent` = the body bytes as they go over the wire (signed as such).
+export function requestHeaders(http, request, sent, now = Date.now()) {
   const h = { ...http.headers, "content-type": request.contentType, "user-agent": http.userAgent };
   if (request.source) h["x-kafka-source"] = request.source;
-  if (http.idempotencyHeader && request.key) h[http.idempotencyHeader] = request.key;
-  if (http.hmacSecret) h[http.signatureHeader] = sign(http.hmacSecret, request.body, now);
+  const key = http.idempotencyHeader && request.key ? request.key : "";
+  if (key) h[http.idempotencyHeader] = key;
+  if (http.hmacSecret) h[http.signatureHeader] = sign(http.hmacSecret, sent, key, now);
   if (http.compress === "gzip") h["content-encoding"] = "gzip";
   return h;
 }
 
 export function httpPoster(http, fetchImpl = globalThis.fetch, stopSignal = undefined, log = () => {}) {
-  const tokens = http.oauth2 ? new TokenSource(http.oauth2, fetchImpl) : null;
+  const tokens = http.oauth2 ? new TokenSource(http.oauth2, fetchImpl, { timeoutMs: http.timeoutMs, stopSignal }) : null;
   return async function post(request) {
     const signals = [AbortSignal.timeout(http.timeoutMs)];
     if (stopSignal) signals.push(stopSignal);
     const signal = AbortSignal.any(signals);
     const started = performance.now();
-    const body = http.compress === "gzip" ? gzipSync(request.body) : request.body;
-    const send = async (force) => {
-      const headers = requestHeaders(http, request);
-      if (tokens) headers.authorization = `Bearer ${await tokens.get({ force, signal })}`;
-      const res = await fetchImpl(http.url, { method: http.method, headers, body, redirect: "manual", signal });
+    const attempts = [];
+    const sent = http.compress === "gzip" ? gzipSync(request.body) : Buffer.from(request.body);
+    const send = async (failedToken) => {
+      const headers = requestHeaders(http, request, sent);
+      let token;
+      if (tokens) {
+        token = await tokens.get({ failed: failedToken });
+        headers.authorization = `Bearer ${token}`;
+      }
+      const t0 = performance.now();
+      const res = await fetchImpl(http.url, { method: http.method, headers, body: sent, redirect: "manual", signal });
       await res.arrayBuffer().catch(() => undefined); // drain so the connection can be reused
-      return res;
+      attempts.push({ status: res.status, ms: performance.now() - t0 });
+      return { res, token };
     };
     try {
-      let res = await send(false);
-      // An expired or revoked token: fetch a new one and try once more before counting the 401 as an endpoint problem.
-      if (tokens && res.status === 401) res = await send(true);
-      return { status: res.status, retryAfterMs: retryAfterMs(res.headers.get("retry-after")), ms: performance.now() - started };
+      let { res, token } = await send(undefined);
+      // An expired or revoked token: fetch a new one (once, shared by all partitions) and try again before counting the
+      // 401 as an endpoint problem.
+      if (tokens && res.status === 401) ({ res } = await send(token));
+      return { status: res.status, retryAfterMs: retryAfterMs(res.headers.get("retry-after")), ms: performance.now() - started, attempts };
     } catch (err) {
-      if (err instanceof TokenError) log(err.message);
-      return { status: 0, retryAfterMs: 0, ms: performance.now() - started };
+      if (!stopSignal?.aborted) {
+        const why = err instanceof TokenError ? err.message : `${err.name}: ${err.cause?.code || err.cause?.message || err.message}`;
+        log(`request to ${http.safeUrl} got no answer (${why})`);
+      }
+      if (!attempts.length || err instanceof TokenError) attempts.push({ status: 0, ms: performance.now() - started });
+      return { status: 0, retryAfterMs: 0, ms: performance.now() - started, attempts };
     }
   };
 }

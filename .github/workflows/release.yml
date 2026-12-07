@@ -5,22 +5,32 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
   packages: write
 
 jobs:
   image:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      # `latest` moves only when this tag is the highest version, so re-tagging an old patch release cannot roll it back.
+      - id: tags
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          highest="$(git tag -l 'v*' --sort=-v:refname | head -1)"
+          tags="${image}:${GITHUB_REF_NAME}"
+          if [ "$highest" = "$GITHUB_REF_NAME" ]; then tags="${tags},${image}:latest"; fi
+          echo "list=${tags}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -29,6 +39,4 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=Condense connector that sends Kafka records to an HTTP endpoint
             org.opencontainers.image.licenses=Apache-2.0
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}:latest
+          tags: ${{ steps.tags.outputs.list }}

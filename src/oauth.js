@@ -1,28 +1,34 @@
-// OAuth 2.0 client-credentials tokens for the sink. A token is fetched on first use, cached until 60 s before it
-// expires, and fetched again when the endpoint answers 401 (see http.js). The secret and the token are never logged.
+// OAuth 2.0 client-credentials tokens for the sink. A token is fetched on first use, cached until shortly before it
+// expires, and fetched again when the endpoint answers 401 with that token (see http.js). The secret and the token are
+// never logged.
 
 export class TokenError extends Error {
   name = "TokenError";
 }
 
 export class TokenSource {
-  constructor(cfg, fetchImpl = globalThis.fetch, now = () => Date.now()) {
+  constructor(cfg, fetchImpl = globalThis.fetch, { timeoutMs = 10000, stopSignal, now = () => Date.now() } = {}) {
     this.cfg = cfg;
     this.fetch = fetchImpl;
+    this.timeoutMs = timeoutMs;
+    this.stopSignal = stopSignal;
     this.now = now;
     this.token = null;
     this.expires = 0;
     this.pending = null;
   }
 
-  async get({ force = false, signal } = {}) {
-    if (!force && this.token && this.now() < this.expires) return this.token;
-    // One request at a time: partitions sending in parallel share the same refresh.
-    this.pending ??= this.#fetch(signal).finally(() => (this.pending = null));
+  // `failed` = the token an endpoint just refused. A refresh happens only if that is still the cached token, so ten
+  // partitions that all got a 401 for the same token cause one token request, not ten.
+  async get({ failed } = {}) {
+    const stale = failed !== undefined && failed === this.token;
+    if (!stale && this.token && this.now() < this.expires) return this.token;
+    // One request at a time, on its own timeout: a partition whose request timed out must not fail the shared refresh.
+    this.pending ??= this.#fetch().finally(() => (this.pending = null));
     return this.pending;
   }
 
-  async #fetch(signal) {
+  async #fetch() {
     const { tokenUrl, clientId, clientSecret, scope, audience, authMethod } = this.cfg;
     const form = new URLSearchParams({ grant_type: "client_credentials" });
     if (scope) form.set("scope", scope);
@@ -35,14 +41,22 @@ export class TokenSource {
       form.set("client_id", clientId);
       form.set("client_secret", clientSecret);
     }
-    const res = await this.fetch(tokenUrl, { method: "POST", headers, body: form, redirect: "manual", signal });
+    const signals = [AbortSignal.timeout(this.timeoutMs)];
+    if (this.stopSignal) signals.push(this.stopSignal);
+    let res;
+    try {
+      res = await this.fetch(tokenUrl, { method: "POST", headers, body: form, redirect: "manual", signal: AbortSignal.any(signals) });
+    } catch (err) {
+      throw new TokenError(`token endpoint did not answer (${err.cause?.code || err.name})`);
+    }
     const body = await res.json().catch(() => ({}));
     if (!res.ok || typeof body.access_token !== "string") {
-      throw new TokenError(`token endpoint answered HTTP ${res.status}${body.error ? ` (${body.error})` : ""}`);
+      throw new TokenError(`token endpoint answered HTTP ${res.status}${typeof body.error === "string" ? ` (${body.error.slice(0, 60)})` : ""}`);
     }
     const ttl = Number(body.expires_in) > 0 ? Number(body.expires_in) * 1000 : 300000;
     this.token = body.access_token;
-    this.expires = this.now() + Math.max(0, ttl - 60000);
+    // Refresh a little early: 60 s before expiry, or half the lifetime for short-lived tokens.
+    this.expires = this.now() + ttl - Math.min(60000, ttl / 2);
     return this.token;
   }
 }

@@ -165,11 +165,17 @@ export function loadConfig(env, version = "0.0.0") {
       onReject: oneOf(env, "ON_REJECT", ON_REJECT, "drop"),
       dlqTopic: (env.DLQ_TOPIC || "").trim(),
       retryAfterMaxMs: int(env, "RETRY_AFTER_MAX_MS", 60000, 0),
+      // How long start-up waits for Kafka and the topics before exiting with code 1; 0 = wait for ever.
+      startupTimeoutMs: int(env, "STARTUP_TIMEOUT_S", 600, 0) * 1000,
     },
     metrics: {
       port: int(env, "METRICS_PORT", 0, 0),
+      host: (env.METRICS_HOST || "0.0.0.0").trim(),
     },
   };
+  if (cfg.http.hmacSecret && !cfg.http.signatureHeader) {
+    throw new ConfigError("HMAC_SECRET is set but SIGNATURE_HEADER is none: requests would be signed into no header");
+  }
   if (cfg.http.oauth2 && "authorization" in cfg.http.headers) {
     throw new ConfigError("HTTP_HEADERS cannot set Authorization when OAUTH2_TOKEN_URL is set");
   }

@@ -5,8 +5,9 @@ import { readFileSync } from "node:fs";
 import { Kafka, logLevel } from "kafkajs";
 import { loadConfig, ConfigError } from "./src/config.js";
 import { httpPoster } from "./src/http.js";
-import { chunks, sendChunk, RejectedError, StoppingError } from "./src/sink.js";
+import { chunks, recordBytes, sendChunk, RejectedError, StoppingError } from "./src/sink.js";
 import { Metrics, serveMetrics } from "./src/metrics.js";
+import { permanentKafkaError } from "./src/startup.js";
 
 const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
@@ -39,7 +40,7 @@ const metrics = new Metrics(version);
 const httpPost = httpPoster(cfg.http, globalThis.fetch, stopping.signal, log);
 async function post(request) {
   const answer = await httpPost(request);
-  metrics.request(answer.status, answer.ms);
+  for (const a of answer.attempts) metrics.request(a.status, a.ms);
   return answer;
 }
 const totals = { delivered: 0, rejected: 0 };
@@ -74,15 +75,19 @@ function waiter(heartbeat) {
   };
 }
 
-// Retries a start-up step while Kafka or the topic is not there yet (common when the connector starts first).
-// Wrong credentials are not retried: that needs a person.
+// Retries a start-up step while Kafka or the topic is not there yet (common when the connector starts first), up to
+// STARTUP_TIMEOUT_S in total, then exits so the platform shows the failure instead of a connector that waits for ever.
+const startedAt = Date.now();
 async function untilReady(what, fn) {
   for (;;) {
     try {
       return await fn();
     } catch (err) {
-      if (stopping.signal.aborted || /SASLAuthentication|TopicAuthorization|GroupAuthorization/.test(err.name || "")) throw err;
-      log(`waiting for ${what}: ${err.message}; retrying in 5 s`);
+      if (stopping.signal.aborted) throw err;
+      if (permanentKafkaError(err)) throw new Error(`${what}: ${err.type || err.name}: ${err.message} (fix credentials or ACLs)`);
+      const limit = cfg.sink.startupTimeoutMs;
+      if (limit && Date.now() - startedAt > limit) throw new Error(`${what}: still failing after ${limit / 1000} s: ${err.message}`);
+      log(`waiting for ${what}: ${err.type || err.message}; retrying in 5 s`);
       await new Promise((r) => setTimeout(r, 5000));
     }
   }
@@ -90,18 +95,16 @@ async function untilReady(what, fn) {
 
 async function main() {
   if (cfg.metrics.port) {
-    await serveMetrics(cfg.metrics.port, metrics);
+    await serveMetrics(cfg.metrics.port, metrics, cfg.metrics.host);
     log(`metrics on :${cfg.metrics.port}/metrics, health on :${cfg.metrics.port}/healthz`);
   }
   if (producer) await untilReady("Kafka (DLQ producer)", () => producer.connect());
   await untilReady("Kafka", () => consumer.connect());
   const admin = kafka.admin();
   await untilReady("Kafka (admin)", () => admin.connect());
-  await untilReady(`topic(s) ${cfg.kafka.topics.join(", ")}`, async () => {
-    const existing = new Set(await admin.listTopics());
-    const missing = cfg.kafka.topics.filter((t) => !existing.has(t));
-    if (missing.length) throw new Error(`${missing.join(", ")} not found`);
-  });
+  // fetchTopicMetadata (not listTopics, which silently hides topics this user may not read): a missing topic is
+  // UNKNOWN_TOPIC_OR_PARTITION and is waited for; a forbidden one is TOPIC_AUTHORIZATION_FAILED and stops at once.
+  await untilReady(`topic(s) ${cfg.kafka.topics.join(", ")}`, () => admin.fetchTopicMetadata({ topics: cfg.kafka.topics }));
   await admin.disconnect();
   for (const topic of cfg.kafka.topics) await consumer.subscribe({ topic, fromBeginning: cfg.kafka.fromBeginning });
   log(`sending ${cfg.kafka.topics.join(", ")} to ${cfg.http.method} ${cfg.http.safeUrl} as ${cfg.sink.bodyFormat}, batch ${cfg.sink.batchSize}`);
@@ -112,7 +115,8 @@ async function main() {
   await consumer.run({
     eachBatchAutoResolve: false,
     eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary, isRunning, isStale }) => {
-      for (const chunk of chunks(batch.messages, cfg.sink.batchSize, cfg.sink.batchMaxBytes)) {
+      const measure = (m) => recordBytes(m, batch.topic, batch.partition, cfg.sink);
+      for (const chunk of chunks(batch.messages, cfg.sink.batchSize, cfg.sink.batchMaxBytes, measure)) {
         if (!isRunning() || isStale() || stopping.signal.aborted) return;
         let r;
         try {

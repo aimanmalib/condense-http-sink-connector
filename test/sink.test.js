@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { loadConfig, ConfigError } from "../src/config.js";
-import { buildRequests, deliver, sendChunk, chunks, DeliveryError, RejectedError } from "../src/sink.js";
+import { buildRequests, deliver, sendChunk, chunks, recordBytes, DeliveryError, RejectedError } from "../src/sink.js";
 import { httpPoster, retryAfterMs } from "../src/http.js";
 import { sign, verify } from "../src/sign.js";
 import { gunzipSync } from "node:zlib";
@@ -221,15 +221,20 @@ test("httpPoster: real request carries body, headers and a named User-Agent; tim
   }
 });
 
-test("sign/verify: the reference verifier accepts our signature and refuses tampering, other secrets and old timestamps", () => {
+test("sign/verify: covers the sent bytes and the idempotency key; refuses tampering, other keys, old or malformed headers", () => {
   const now = 1_800_000_000_000;
-  const h = sign("s3cret", '{"a":1}\n', now);
+  const body = Buffer.from('{"a":1}\n');
+  const h = sign("s3cret", body, "t-0-1-1", now);
   assert.match(h, /^t=1800000000,v1=[0-9a-f]{64}$/);
-  assert.equal(verify("s3cret", '{"a":1}\n', h, { now }), true);
-  assert.equal(verify("s3cret", '{"a":2}\n', h, { now }), false);
-  assert.equal(verify("other", '{"a":1}\n', h, { now }), false);
-  assert.equal(verify("s3cret", '{"a":1}\n', h, { now: now + 301_000 }), false);
-  assert.equal(verify("s3cret", '{"a":1}\n', "garbage", { now }), false);
+  assert.equal(verify("s3cret", body, h, { key: "t-0-1-1", now }), true);
+  assert.equal(verify("s3cret", body.toString(), h, { key: "t-0-1-1", now }), true, "string body = same bytes");
+  assert.equal(verify("s3cret", Buffer.from('{"a":2}\n'), h, { key: "t-0-1-1", now }), false);
+  assert.equal(verify("s3cret", body, h, { key: "t-0-9-9", now }), false, "replay under a new key");
+  assert.equal(verify("other", body, h, { key: "t-0-1-1", now }), false);
+  assert.equal(verify("s3cret", body, h, { key: "t-0-1-1", now: now + 301_000 }), false);
+  for (const bad of ["garbage", "", undefined, "t=1800000000,v1=ü", "t=x,v1=" + "a".repeat(64)]) {
+    assert.equal(verify("s3cret", body, bad, { key: "t-0-1-1", now }), false, String(bad));
+  }
 });
 
 test("Retry-After: seconds and HTTP dates", () => {
@@ -270,7 +275,7 @@ test("config: signing, idempotency and compression options", () => {
   assert.throws(() => loadConfig({ ...base, HTTP_COMPRESS: "br" }), /HTTP_COMPRESS/);
 });
 
-test("httpPoster: gzip body, signature over the uncompressed body, idempotency key, Retry-After read", async () => {
+test("httpPoster: gzip body, signature over the bytes sent (checkable before inflating), idempotency key, Retry-After", async () => {
   const seen = [];
   const server = http.createServer((req, res) => {
     const parts = [];
@@ -286,14 +291,13 @@ test("httpPoster: gzip body, signature over the uncompressed body, idempotency k
     const cfg = loadConfig({ ...base, HTTP_URL: `http://127.0.0.1:${server.address().port}/in`, HMAC_SECRET: "k3y", HTTP_COMPRESS: "gzip" });
     const [req] = buildRequests([msg(5, '{"a":1}')], "t", 0, sink());
     const answer = await httpPoster(cfg.http)(req);
-    assert.deepEqual([answer.status, answer.retryAfterMs], [429, 3000]);
+    assert.deepEqual([answer.status, answer.retryAfterMs, answer.attempts.length], [429, 3000, 1]);
     const got = seen[0];
-    const body = gunzipSync(got.raw).toString();
-    assert.equal(body, '{"a":1}\n');
+    assert.equal(verify("k3y", got.raw, got.headers["x-signature"], { key: got.headers["idempotency-key"] }), true, "raw gzip bytes verify");
+    assert.equal(gunzipSync(got.raw).toString(), '{"a":1}\n');
     assert.equal(got.headers["content-encoding"], "gzip");
     assert.equal(got.headers["idempotency-key"], "t-0-5-5");
     assert.equal(got.headers["x-kafka-source"], "t/0/5-5");
-    assert.equal(verify("k3y", body, got.headers["x-signature"]), true);
   } finally {
     server.closeAllConnections();
     server.close();
@@ -389,6 +393,96 @@ test("oauth2: token cached, refreshed once on 401, secrets never in the log", as
     assert.ok(!logs.join(" ").includes("p@ss"), "secret leaked into the log");
   } finally {
     delete process.env.__FAIL_TOKEN;
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("chunks: the byte limit counts what is sent (base64 growth, JSON escaping, envelope), so bodies stay under it", () => {
+  const limit = 1_048_576;
+  const cases = {
+    binary: Array.from({ length: 100 }, (_, i) => ({ offset: String(i), timestamp: "0", key: Buffer.from("k"), value: Buffer.alloc(8999, 0xff), headers: {} })),
+    quotes: Array.from({ length: 100 }, (_, i) => ({ offset: String(i), timestamp: "0", key: null, value: Buffer.from('"'.repeat(9000)), headers: {} })),
+  };
+  for (const [name, messages] of Object.entries(cases)) {
+    for (const [bodyFormat, payload] of [["ndjson", "value"], ["json-array", "envelope"]]) {
+      const sk = sink({ bodyFormat, payload, batchMaxBytes: 900000 });
+      const measure = (m) => recordBytes(m, "t", 0, sk);
+      const bodies = [...chunks(messages, 100, sk.batchMaxBytes, measure)].flatMap((c) => buildRequests(c, "t", 0, sk));
+      const largest = Math.max(...bodies.map((r) => Buffer.byteLength(r.body)));
+      assert.ok(largest <= 900000 && largest < limit, `${name} ${bodyFormat}/${payload}: ${largest} bytes`);
+      assert.equal(bodies.reduce((n, r) => n + r.messages.length, 0), 100);
+    }
+  }
+});
+
+test("config: HMAC_SECRET with SIGNATURE_HEADER=none is refused", () => {
+  assert.throws(() => loadConfig({ ...base, HMAC_SECRET: "k", SIGNATURE_HEADER: "none" }), /SIGNATURE_HEADER is none/);
+  assert.equal(loadConfig({ ...base, STARTUP_TIMEOUT_S: "0" }).sink.startupTimeoutMs, 0);
+  assert.equal(loadConfig(base).sink.startupTimeoutMs, 600000);
+});
+
+test("startup: permanent Kafka errors are recognised by kafkajs type and name", async () => {
+  const { permanentKafkaError } = await import("../src/startup.js");
+  const { KafkaJSProtocolError, KafkaJSSASLAuthenticationError, KafkaJSConnectionError } = (await import("kafkajs")).default ?? (await import("kafkajs"));
+  assert.equal(permanentKafkaError(new KafkaJSProtocolError({ type: "TOPIC_AUTHORIZATION_FAILED", code: 29, retriable: false, message: "x" })), true);
+  assert.equal(permanentKafkaError(new KafkaJSProtocolError({ type: "GROUP_AUTHORIZATION_FAILED", code: 30, retriable: false, message: "x" })), true);
+  assert.equal(permanentKafkaError(new KafkaJSSASLAuthenticationError("bad password")), true);
+  assert.equal(permanentKafkaError(new KafkaJSProtocolError({ type: "UNKNOWN_TOPIC_OR_PARTITION", code: 3, retriable: true, message: "x" })), false);
+  assert.equal(permanentKafkaError(new KafkaJSConnectionError("refused")), false);
+});
+
+test("oauth: short-lived tokens are cached, one refresh for many 401s, a caller's timeout does not fail the shared refresh", async () => {
+  const { TokenSource } = await import("../src/oauth.js");
+  let n = 0;
+  let clock = 0;
+  const slowFetch = async (_url, opts) => {
+    n++;
+    await new Promise((r, j) => {
+      const t = setTimeout(r, 50);
+      opts.signal.addEventListener("abort", () => (clearTimeout(t), j(new Error("aborted"))));
+    });
+    return new Response(JSON.stringify({ access_token: `tok${n}`, expires_in: 30 }), { status: 200 });
+  };
+  const ts = new TokenSource({ tokenUrl: "http://x/t", clientId: "a", clientSecret: "b", authMethod: "post" }, slowFetch, { timeoutMs: 5000, now: () => clock });
+  assert.equal(await ts.get(), "tok1");
+  clock = 10_000;
+  assert.equal(await ts.get(), "tok1", "30 s token must be cached for 15 s");
+  const all = await Promise.all(Array.from({ length: 10 }, () => ts.get({ failed: "tok1" })));
+  assert.deepEqual(new Set(all), new Set(["tok2"]));
+  assert.equal(n, 2, "ten 401s for the same token = one refresh");
+  assert.equal(await ts.get({ failed: "tok1" }), "tok2", "a late 401 for the old token reuses the new one");
+  assert.equal(n, 2);
+});
+
+test("metrics: an OAuth retry after 401 counts as two requests; port in use is a clear error", async () => {
+  const { Metrics, serveMetrics } = await import("../src/metrics.js");
+  const m = new Metrics("x");
+  const a = await serveMetrics(0, m, "127.0.0.1");
+  try {
+    await assert.rejects(serveMetrics(a.address().port, m, "127.0.0.1"), /metrics server on 127.0.0.1:\d+: EADDRINUSE/);
+  } finally {
+    a.close();
+  }
+  let valid = "";
+  let issued = 0;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url === "/token") {
+        valid = `tok${++issued}`;
+        return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ access_token: valid, expires_in: 3600 }));
+      }
+      res.writeHead(req.headers.authorization === `Bearer ${valid}` && issued > 1 ? 200 : 401).end();
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const cfg = loadConfig({ ...base, HTTP_URL: `${url}/in`, OAUTH2_TOKEN_URL: `${url}/token`, OAUTH2_CLIENT_ID: "i", OAUTH2_CLIENT_SECRET: "s" });
+    const answer = await httpPoster(cfg.http)({ body: "{}\n", contentType: "application/x-ndjson" });
+    assert.deepEqual(answer.attempts.map((x) => x.status), [401, 200]);
+  } finally {
     server.closeAllConnections();
     server.close();
   }

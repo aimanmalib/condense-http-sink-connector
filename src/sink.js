@@ -146,21 +146,31 @@ export async function sendChunk({ messages, topic, partition, sink, post, sleep,
   return { delivered, rejected };
 }
 
-// Splits a Kafka batch into requests of at most `size` records and about `maxBytes` of record data (0 = no byte limit),
+// Splits a Kafka batch into requests of at most `size` records and at most `maxBytes` of request body (0 = no byte limit),
 // so a batch of large records does not hit the endpoint's body limit (nginx refuses bodies over 1 MiB by default).
-// A single record larger than `maxBytes` still goes alone; the endpoint decides.
-export function* chunks(messages, size, maxBytes = 0) {
+// `measure(message)` = the bytes that record adds to the body as it will actually be sent (encoded line + separator);
+// see recordBytes(). A single record larger than `maxBytes` still goes alone; the endpoint decides.
+export function* chunks(messages, size, maxBytes = 0, measure = (m) => (m.value ? m.value.length : 4) + 1) {
+  const frame = 2; // "[" + "]" of a JSON array; ndjson has no frame, so this only makes the limit slightly safer
   let chunk = [];
-  let bytes = 0;
+  let bytes = frame;
   for (const m of messages) {
-    const n = (m.value ? m.value.length : 4) + (m.key ? m.key.length : 0) + 1;
+    const n = maxBytes ? measure(m) : 0;
     if (chunk.length && (chunk.length >= size || (maxBytes && bytes + n > maxBytes))) {
       yield chunk;
       chunk = [];
-      bytes = 0;
+      bytes = frame;
     }
     chunk.push(m);
     bytes += n;
   }
   if (chunk.length) yield chunk;
+}
+
+// Bytes one record adds to a request body: its encoded JSON (base64 growth, escaping and the envelope included) + 1 separator.
+// `single` sends plain text as is; ndjson and json-array send its escaped JSON string.
+export function recordBytes(message, topic, partition, sink) {
+  const e = encodeMessage(message, topic, partition, sink.payload);
+  const sent = sink.bodyFormat === "single" ? (e.text ?? e.json) : e.json;
+  return Buffer.byteLength(sent) + 1;
 }

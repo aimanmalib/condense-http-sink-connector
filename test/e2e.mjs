@@ -33,7 +33,7 @@ const server = http.createServer((req, res) => {
   req.on("end", () => {
     const raw = Buffer.concat(body);
     const text = req.headers["content-encoding"] === "gzip" ? gunzipSync(raw).toString() : raw.toString();
-    requests.push({ mode, ua: req.headers["user-agent"], ct: req.headers["content-type"], body: text, sig: req.headers["x-signature"], key: req.headers["idempotency-key"] });
+    requests.push({ mode, ua: req.headers["user-agent"], ct: req.headers["content-type"], body: text, raw, sig: req.headers["x-signature"], key: req.headers["idempotency-key"] });
     res.statusCode = mode === "down" ? 503 : text.includes("POISON") ? 422 : 200;
     res.end();
   });
@@ -91,7 +91,7 @@ const got = new Set(seqs("up"));
 assert.equal(got.size, 250, `B: ${got.size}/250 records arrived\n${logA}\n${logB}`);
 const upReqs = requests.filter((r) => r.mode === "up");
 assert.ok(upReqs.every((r) => r.ua === `condense-http-sink/${version}` && r.ct === "application/x-ndjson"));
-assert.ok(upReqs.every((r) => verify("e2e-secret", r.body, r.sig)), "B: a signature did not verify");
+assert.ok(upReqs.every((r) => verify("e2e-secret", r.raw, r.sig, { key: r.key })), "B: a signature did not verify over the bytes sent");
 assert.ok(upReqs.every((r) => new RegExp(`^${topic.replace(/\./g, "\\.")}-[01]-[0-9]+-[0-9]+$`).test(r.key)), "B: idempotency key missing");
 assert.equal(health, 200);
 const deliveredMetric = [...prom.matchAll(/records_delivered_total\{topic="[^"]+"\} (\d+)/g)].reduce((a, m) => a + Number(m[1]), 0);

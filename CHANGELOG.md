@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0
+
+Fixes from an independent review of 0.2 and 0.3. **The signature scheme changed**: receivers built for 0.2 or 0.3 must update.
+
+- Signatures cover the bytes actually sent (gzip bytes when compressed) and the idempotency key: `HMAC(t + "." + key + "." + body)`.
+  Receivers check before inflating, and a captured request cannot be replayed under a new key. The Python verifier in the README
+  no longer raises on a missing or malformed header.
+- `BATCH_MAX_BYTES` now counts the encoded body (base64 growth, JSON escaping, envelope). Before, bodies of binary or quote-heavy
+  records reached 1.2 to 1.8 MB under a 900 kB limit and were refused with 413 for ever.
+- `HMAC_SECRET` with `SIGNATURE_HEADER=none` is refused at start; before, no request could be sent and nothing was logged.
+  A request that gets no answer now logs why.
+- OAuth: tokens that live 60 s or less are cached (refresh at half their life); ten partitions answered 401 for the same token
+  cause one refresh; the token request has its own timeout, so one partition's timeout no longer fails the others.
+- Start-up stops at once on authentication and authorization errors (including a topic the user may not read, which was waited
+  for silently) and gives up after `STARTUP_TIMEOUT_S` (default 600) on anything else.
+- `METRICS_HOST`; a metrics port already in use stops start-up with the reason. An OAuth retry after 401 counts as two requests.
+- Quickstart receiver: checks the signature before inflating and caps body and inflated size.
+- Release workflow: `contents: read`, actions pinned to commit SHAs, `latest` moves only for the highest version.
+
 ## 0.3.0
 
 - OAuth 2.0 client credentials (`OAUTH2_*`): token cached, fetched again once on 401; token errors are logged without

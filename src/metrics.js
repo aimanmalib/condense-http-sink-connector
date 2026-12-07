@@ -78,5 +78,8 @@ export function serveMetrics(port, metrics, host = "0.0.0.0") {
       res.writeHead(404).end();
     }
   });
-  return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
+  return new Promise((resolve, reject) => {
+    server.once("error", (err) => reject(new Error(`metrics server on ${host}:${port}: ${err.code || err.message}`)));
+    server.listen(port, host, () => resolve(server));
+  });
 }
