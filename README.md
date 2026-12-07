@@ -9,9 +9,9 @@
 <a href="#quick-start">Quick start</a> · <a href="#configuration">Configuration</a> · <a href="#limits">Limits</a> · <a href="#bahasa-melayu">Bahasa Melayu</a><br>
 Built in Malaysia by <a href="https://aimanmalib.com">Aiman Malib</a> · <a href="https://sasateguh.com">Sasa Teguh</a></p>
 
-A Kafka consumer for [Condense](https://www.condense.io) pipelines, and any other Kafka cluster, that sends records to a webhook, a REST API or a dashboard's ingest route. In the drill below the endpoint answered 503 for 20 seconds while 100 records a second kept arriving: all 5,950 records written were accepted, the backlog cleared 4.5 seconds after the endpoint came back, and none was skipped. It signs requests, adds idempotency keys, speaks OAuth 2.0, and exposes Prometheus metrics. Each number on this page comes from a test or a measurement in this repository.
+A Kafka consumer for [Condense](https://www.condense.io) pipelines, and any other Kafka cluster, that sends records to a webhook, a REST API or a dashboard's ingest route. In the drill below the endpoint answered 503 for 20 seconds while 100 records a second kept arriving: all 5,990 records written were accepted, the backlog cleared 3.5 seconds after the endpoint came back, and none was skipped. It signs requests, adds idempotency keys, speaks OAuth 2.0, and exposes Prometheus metrics. Each number on this page comes from a test or a measurement in this repository.
 
-<p align="center"><img src="docs/images/outage-recovery.png" width="720" alt="Chart: records written to Kafka and records accepted by the endpoint over 60 seconds. During a 20-second 503 outage the accepted line stays flat, then jumps back to the written line 4.5 seconds after recovery; 5,950 written, 5,950 accepted."></p>
+<p align="center"><img src="docs/images/outage-recovery.png" width="720" alt="Chart: records written to Kafka and records accepted by the endpoint over 60 seconds. During a 20-second 503 outage the accepted line stays flat, then jumps back to the written line 3.5 seconds after recovery; 5,990 written, 5,990 accepted."></p>
 
 <p align="center"><sub>Measured with <a href="bench/outage.mjs"><code>bench/outage.mjs</code></a> on a local Kafka broker; raw samples in <a href="docs/data/outage.csv"><code>docs/data/outage.csv</code></a>.</sub></p>
 
@@ -45,7 +45,7 @@ docker compose up --build
 
 This starts Kafka, a producer writing telematics records for five trucks, the connector, and a receiver that checks every signature. A real run:
 
-<p align="center"><img src="docs/images/quickstart.png" width="720" alt="Terminal output of the quickstart: the connector waits for the telematics topic, then sends; the receiver prints batches with signature ok and idempotency keys; the metrics endpoint shows 42 records delivered in 19 requests, all HTTP 200."></p>
+<p align="center"><img src="docs/images/quickstart.png" width="720" alt="Terminal output of the quickstart: the connector waits for the telematics topic, then sends; the receiver prints batches with signature ok and idempotency keys; the metrics endpoint shows 374 records delivered in 351 requests, all HTTP 200."></p>
 
 Metrics are on http://localhost:9464/metrics. The first seconds also show a few kafkajs errors (`This server does not host this topic-partition`, `The group coordinator is not available`) while the producer creates the topic; they stop once it exists. The picture leaves them out. Stop with Ctrl+C, then `docker compose down`.
 
@@ -100,7 +100,7 @@ In Condense, publish this repository (or your fork) as an **Output Connector** a
 | `RETRIES` | `5` | Attempts per request before the batch is handed back to kafkajs, which retries it and then restarts the consumer from the last committed offset. Retrying never stops while the endpoint keeps failing. |
 | `RETRY_BACKOFF_MS` | `1000` | First wait; doubles on every retry. The connector keeps its group heartbeat alive while it waits. |
 | `RETRY_AFTER_MAX_MS` | `60000` | Longest wait the connector accepts from an endpoint's `Retry-After`. |
-| `STARTUP_TIMEOUT_S` | `600` | How long start-up waits for Kafka and the topics before exiting with code 1. `0` = wait for ever. Authentication and authorization errors exit at once. |
+| `STARTUP_TIMEOUT_S` | `600` | How long start-up waits for Kafka and the topics before exiting with code 1. `0` = wait for ever. Authentication and authorization errors exit at once. `ILLEGAL_SASL_STATE`, which SASL settings against a listener without SASL also cause, is retried until this timeout, with the reason in every log line. |
 | `REJECT_STATUSES` | `400,422` | 4xx codes that mean the records themselves are bad. `408` and `429` are not allowed here. |
 | `ON_REJECT` | `drop` | `drop`: log, optionally copy to the DLQ, continue. `stop`: commit what was delivered and exit with code 1, so the failure shows up instead of looping. |
 | `DLQ_TOPIC` | none | Kafka topic that receives bad records with headers `x-sink-status` and `x-sink-source` (`topic/partition/offset`). |
@@ -223,7 +223,7 @@ Moving the offset commit before the HTTP call makes step 2 fail with records mis
 
 Connector ini membaca topik Kafka dan menghantar rekodnya ke endpoint HTTP: webhook, REST API atau laluan ingest papan pemuka. Ia dibina untuk saluran [Condense](https://www.condense.io), dan berjalan atas mana-mana kluster Kafka.
 
-- **Tiada rekod hilang bila endpoint jatuh.** Offset rekod hanya di-commit selepas endpoint menerimanya (2xx) atau menolaknya sebagai rekod rosak (400 atau 422). Bila endpoint jatuh atau gagal dengan cara lain (tiada jawapan, redirect, 401, 403, 404, 413, 429, 5xx), connector terus mencuba semula dan tidak melangkau apa-apa, termasuk selepas restart. Dalam ujian di atas, endpoint menjawab 503 selama 20 saat: kesemua 5,950 rekod tetap diterima.
+- **Tiada rekod hilang bila endpoint jatuh.** Offset rekod hanya di-commit selepas endpoint menerimanya (2xx) atau menolaknya sebagai rekod rosak (400 atau 422). Bila endpoint jatuh atau gagal dengan cara lain (tiada jawapan, redirect, 401, 403, 404, 413, 429, 5xx), connector terus mencuba semula dan tidak melangkau apa-apa, termasuk selepas restart. Dalam ujian di atas, endpoint menjawab 503 selama 20 saat: kesemua 5,990 rekod tetap diterima.
 - **Rekod rosak tidak menyekat aliran.** Hanya 400 dan 422 dikira rekod rosak. Batch yang ditolak dihantar semula satu demi satu, jadi hanya rekod rosak yang dibuang atau disalin ke topik DLQ.
 - **Penerima boleh percaya dan menapis pendua.** Tandatangan HMAC-SHA256 atas bait yang dihantar dan idempotency key (contoh pengesah Node dan Python di atas), `Idempotency-Key` pada setiap request, OAuth 2.0 client credentials.
 - **Mudah dipantau.** `/metrics` Prometheus dan `/healthz`.
