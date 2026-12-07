@@ -53,15 +53,14 @@ Values that are JSON are sent as JSON. Other values are sent as JSON strings in 
 
 ## What a request looks like
 
-`BODY_FORMAT=ndjson`, `PAYLOAD=value`, records from the Condense telematics simulator:
+`BODY_FORMAT=ndjson`, `PAYLOAD=value`, one record from the Condense telematics simulator (a batch has one such line per record):
 
 ```http
 POST /ingest HTTP/1.1
 Content-Type: application/x-ndjson
 User-Agent: condense-http-sink/0.1.0
 
-{"vehicleId":"20101090","timestamp":1796643125,"speed":44.65,"rpm":1456,"fuelLevel":52.74}
-{"vehicleId":"20101091","timestamp":1796643127,"speed":12.3,"rpm":980,"fuelLevel":61.02}
+{"vehicleId":"20101090","timestamp":1796643125,"location":{"lat":-75.0981,"lon":83.321},"speed":44.65,"rpm":1456,"fuelLevel":52.74,"engineTemp":90,"tirePressure":{"frontLeft":31.5,"frontRight":31.02,"rearLeft":34.98,"rearRight":32.91},"ignition":"on"}
 ```
 
 ## Tests
@@ -76,7 +75,7 @@ The end-to-end run starts the connector three times against a local endpoint: wh
 ## Limits
 
 - Delivery is at-least-once, so an endpoint can see a record twice after a restart. Use the `envelope` payload's `topic`/`partition`/`offset` as an idempotency key if that matters.
-- Records are sent in order within a partition. Partitions are processed in parallel by kafkajs.
+- Records are sent in order within a partition, one partition batch at a time (the kafkajs default).
 - No request signing beyond static headers.
 
 ## License
