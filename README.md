@@ -201,20 +201,22 @@ npm test                                         # unit tests, no Kafka needed
 KAFKA_BROKERS=127.0.0.1:9092 node test/e2e.mjs   # against a real broker
 ```
 
-CI runs both, the second against a single-node Kafka service. The unit tests also run the README's example signature through both verifiers. The end-to-end run starts the connector seven times against a local endpoint:
+CI runs both, the second against a single-node Kafka service. The unit tests also run the README's example signature through both verifiers. The end-to-end run starts the connector nine times against a local endpoint:
 
 1. The endpoint answers 503: nothing may be committed, and a stop signal (`SIGTERM`) during the retries must stop the connector within 5 seconds.
 2. The endpoint recovers: all 250 records from the outage must arrive, gzipped, with signatures that verify over the bytes sent and the idempotency key, and `/metrics` and `/healthz` must report them.
 3. One record answered 422 inside an ndjson batch: the batch is resent record by record, the bad record lands in the DLQ, the other nine arrive, and nothing already delivered is sent again.
 4. `ON_REJECT=stop` with three good records before the bad one in the same batch: the connector must exit with code 1, and once started again it must not send the three good records a second time.
 5. `START_FROM=latest` and a new consumer group: 20 records fetched while the endpoint answers 401 must all arrive after a restart.
+6. The same after kafkajs moved the position itself: the records being retried are deleted (as retention would), kafkajs resets to the newest offset, and the 20 records written after that must all arrive after a restart.
 
-Moving the offset commit before the HTTP call makes step 2 fail with records missing; dropping the commit of the start position makes step 5 fail.
+Moving the offset commit before the HTTP call makes step 2 fail with records missing; dropping the commit of the start position makes steps 5 and 6 fail.
 
 ## Limits
 
 - Delivery is at-least-once, so an endpoint can see a record twice after a restart or a rebalance (see the idempotency key above).
 - An endpoint that answers `400` or `422` to every record, for example because it expects another payload format, makes every record a bad record: they are dropped, or copied to `DLQ_TOPIC`. Set up a new endpoint with `ON_REJECT=stop` or a `DLQ_TOPIC`.
+- With `START_FROM=latest`, a new group's start position is fixed when its first batch arrives. If the group rebalances before that (seconds after start), records written in between are not sent.
 - Kafka deletes records older than the topic's retention whether they were sent or not. If the endpoint stays down longer than that, the connector resumes at the oldest record left with `START_FROM=earliest`, and at the newest with `START_FROM=latest`, skipping the rest. Keep retention longer than the outages you plan for, and use `earliest` when no record may be skipped.
 - Within one partition, records are sent in order, one partition batch at a time (the kafkajs default).
 - One endpoint per connector. Run one connector per endpoint, each with its own `KAFKA_GROUP_ID`.

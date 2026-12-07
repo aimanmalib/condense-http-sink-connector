@@ -1,6 +1,6 @@
 // End-to-end check against a real Kafka broker (not part of `npm test`):
 //   KAFKA_BROKERS=127.0.0.1:9092 node test/e2e.mjs
-// Runs the connector as a child process seven times against a local HTTP endpoint:
+// Runs the connector as a child process nine times against a local HTTP endpoint:
 //   A. endpoint answers 503: nothing may be committed;
 //   B. endpoint healthy: every record from A arrives (at-least-once), gzipped and signed, with an idempotency key and the
 //      sink's own User-Agent, and /metrics + /healthz report it;
@@ -8,7 +8,8 @@
 //      DLQ, the other nine arrive, nothing from B is resent;
 //   D. ON_REJECT=stop: the connector exits with code 1 on a poison record that follows three good ones in the same batch;
 //      started again, it does not send the three good ones a second time;
-//   E. START_FROM=latest and a new group: records fetched while the endpoint answers 401 still arrive after a restart.
+//   E. START_FROM=latest and a new group: records fetched while the endpoint answers 401 still arrive after a restart;
+//   F. the same after kafkajs moved the position itself (OFFSET_OUT_OF_RANGE: the records it was retrying were deleted).
 // Step A also checks that SIGTERM during retries stops the connector within 5 s.
 import { spawn } from "node:child_process";
 import http from "node:http";
@@ -36,7 +37,7 @@ const server = http.createServer((req, res) => {
     const raw = Buffer.concat(body);
     const text = req.headers["content-encoding"] === "gzip" ? gunzipSync(raw).toString() : raw.toString();
     requests.push({ mode, ua: req.headers["user-agent"], ct: req.headers["content-type"], body: text, raw, sig: req.headers["x-signature"], key: req.headers["idempotency-key"] });
-    res.statusCode = mode === "down" ? 503 : mode === "deny" ? 401 : text.includes("POISON") ? 422 : 200;
+    res.statusCode = mode === "down" ? 503 : mode.startsWith("deny") ? 401 : text.includes("POISON") ? 422 : 200;
     res.end();
   });
 });
@@ -166,8 +167,40 @@ const { out: logE2 } = await c.stop();
 assert.equal(gotE().size, 20, `E: ${gotE().size}/20 records fetched while the endpoint answered 401 arrived after the restart\n${logE1}\n${logE2}`);
 console.log("E ok: START_FROM=latest, 20 records refused with 401, then all 20 delivered after a restart");
 
+// F: while the endpoint answers 401, the records being retried are deleted (as retention would), kafkajs resets the
+// position to "latest" on its own, and new records arrive; after a restart those new records must all arrive.
+const topicF = `${topic}.reset`;
+await admin.createTopics({ topics: [{ topic: topicF, numPartitions: 1 }], waitForLeaders: true });
+const envF = { INPUT_TOPICS: topicF, KAFKA_GROUP_ID: `e2e-reset-${run}`, START_FROM: "latest" };
+mode = "deny-f";
+c = connector({ ...envF, METRICS_PORT: String(metricsPort + 2) });
+for (let i = 0; i < 80; i++) {
+  if (await fetch(`http://127.0.0.1:${metricsPort + 2}/healthz`).then((r) => r.status === 200, () => false)) break;
+  await sleep(250);
+}
+await sleep(2000);
+const sendF = (from, n) => producer.send({ topic: topicF, messages: Array.from({ length: n }, (_, i) => ({ key: "f", value: JSON.stringify({ seq: from + i }) })) });
+await sendF(3000, 10);
+for (let i = 0; i < 40 && !requests.some((r) => r.mode === "deny-f"); i++) await sleep(250);
+await admin.deleteTopicRecords({ topic: topicF, partitions: [{ partition: 0, offset: "10" }] });
+for (let i = 0; i < 80 && !/Offset out of range/.test(c.log()); i++) await sleep(250);
+assert.ok(/Offset out of range/.test(c.log()), `F: kafkajs never reset the position\n${c.log()}`);
+await sleep(2000); // kafkajs has looked up "latest" again (offset 10)
+await sendF(3010, 20);
+const seqF = (m) => new Set(requests.filter((r) => r.mode === m).flatMap((r) => r.body.trim().split("\n").map((l) => JSON.parse(l).seq)));
+for (let i = 0; i < 40 && ![...seqF("deny-f")].some((s) => s >= 3010); i++) await sleep(250);
+const { out: logF1 } = await c.stop();
+assert.ok([...seqF("deny-f")].some((s) => s >= 3010), `F: the records written after the reset were never fetched\n${logF1}`);
+mode = "allow-f";
+c = connector(envF);
+for (let i = 0; i < 60 && seqF("allow-f").size < 20; i++) await sleep(250);
+const { out: logF2 } = await c.stop();
+const gotF = [...seqF("allow-f")].filter((s) => s >= 3010).length;
+assert.equal(gotF, 20, `F: ${gotF}/20 records written after kafkajs reset the position arrived after the restart\n${logF1}\n${logF2}`);
+console.log("F ok: records deleted while retrying, kafkajs reset the position, then all 20 later records delivered after a restart");
+
 await producer.disconnect();
-await admin.deleteTopics({ topics: [topic, dlq, topicE] }).catch(() => {});
+await admin.deleteTopics({ topics: [topic, dlq, topicE, topicF] }).catch(() => {});
 await admin.disconnect();
 server.close();
 console.log("e2e passed");

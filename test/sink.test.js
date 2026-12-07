@@ -620,6 +620,8 @@ test("config: header values with control characters are refused at start (fetch 
   assert.throws(() => loadConfig({ ...base, HTTP_USER_AGENT: "sink\u007f" }), /HTTP_USER_AGENT/);
   assert.throws(() => loadConfig({ ...base, HTTP_HEADERS: '{"X-A":"a\\u001bb"}' }), /invalid header value/);
   assert.equal(loadConfig({ ...base, HTTP_USER_AGENT: "sink caf\u00e9\t1.0" }).http.userAgent, "sink caf\u00e9\t1.0");
+  // fetch strips leading and trailing CR/LF, so such a value worked and still does
+  assert.deepEqual(loadConfig({ ...base, HTTP_HEADERS: '{"X-A":"v1\\r\\n"}' }).http.headers, { "x-a": "v1\r\n" });
 });
 
 test("httpPoster: a request fetch refuses is logged without quoting the refused value", async () => {

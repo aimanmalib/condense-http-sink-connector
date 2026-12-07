@@ -8,9 +8,9 @@ Fixes from a fourth independent review, done before the connector was announced.
   or a partition that has not had a 2xx). kafkajs kept the `START_FROM` position of such a partition in memory only, so
   after a restart, a rebalance or kafkajs's own restart after failed retries it looked up `latest` again, and the records
   it had fetched while the endpoint was failing (a wrong token, a 503) were never sent. The connector now commits the
-  offset of a batch's first record, before sending it, whenever the batch does not continue from the last record done:
-  the first batch after a group join, and after kafkajs moved the position itself (a reset after `OFFSET_OUT_OF_RANGE`).
-  End-to-end step 5 fails without this (measured: 0 of 20 records after the restart).
+  position a batch was fetched from, before sending anything of it, whenever it is not where the last batch ended: the
+  first batch after a group join, and after kafkajs moved the position itself (a reset after `OFFSET_OUT_OF_RANGE`).
+  End-to-end steps 5 and 6 fail without this (measured: 0 of 20 records after the restart).
 - `ON_REJECT=stop` now commits what was delivered before exiting, including records sent just before the bad one in
   the same batch. Before, it committed nothing (kafkajs commits on that call only when an auto-commit interval or
   threshold is set),
@@ -23,9 +23,9 @@ Fixes from a fourth independent review, done before the connector was announced.
   (0.4.0 rejected it too); it now uses a split that 0.4.0 accepts.
 - An OAuth access token that cannot be sent in a header is refused without being printed; fetch's own error quoted it,
   and that error was logged.
-- Refused at start: an `HTTP_USER_AGENT` or `HTTP_HEADERS` value with control characters or characters beyond Latin-1, and
-  an `OAUTH2_TOKEN_URL` with a user name or password. All of them used to make every request fail. A request that fetch
-  refuses is logged without quoting the refused value.
+- Refused at start, where each used to make every request fail: an `HTTP_USER_AGENT` with control characters or characters
+  beyond Latin-1, other control characters and DEL inside an `HTTP_HEADERS` value (NUL, CR and LF already were), and an
+  `OAUTH2_TOKEN_URL` with a user name or password. A request that fetch refuses is logged without quoting the refused value.
 - Retry waits no longer leave an abort listener behind for every 3-second slice.
 - Release workflow: only `vX.Y.Z` tags move `latest`, releases run one at a time, and each final release is also tagged
   without the `v` (`0.5.1`).

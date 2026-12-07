@@ -103,11 +103,12 @@ async function main() {
       // kafkajs keeps a start position it looked up itself (START_FROM, or a reset after OFFSET_OUT_OF_RANGE) in memory
       // only: after a restart or a rebalance it would look it up again and skip every record it fetched and could not
       // deliver. Committing the offset of the batch's first record, not sent yet, pins the position (src/pin.js).
+      // `fetchedOffset` (kafkajs 2.2.4, not in its typings) is where kafkajs fetched from: at or before the first record.
       const tp = `${batch.topic}/${batch.partition}`;
-      const first = batch.messages[0]?.offset;
-      if (first !== undefined && starts.needsCommit(tp, first)) {
-        await commitOffsetsIfNecessary({ topics: [{ topic: batch.topic, partitions: [{ partition: batch.partition, offset: first }] }] });
-        starts.committed(tp, first);
+      const at = batch.fetchedOffset ?? batch.messages[0]?.offset;
+      if (at !== undefined && starts.needsCommit(tp, at)) {
+        await commitOffsetsIfNecessary({ topics: [{ topic: batch.topic, partitions: [{ partition: batch.partition, offset: at }] }] });
+        starts.committed(tp, at);
       }
       const measure = (m) => recordBytes(m, batch.topic, batch.partition, cfg.sink);
       for (const chunk of chunks(batch.messages, cfg.sink.batchSize, cfg.sink.batchMaxBytes, measure)) {
@@ -146,6 +147,10 @@ async function main() {
         starts.done(tp, chunk[chunk.length - 1].offset);
         await heartbeat();
       }
+      // Every record is done: mark the batch's trailing transaction markers done too, as kafkajs's auto-resolve would, so
+      // the next batch starts where `starts` expects it to.
+      resolveOffset(batch.lastOffset());
+      starts.done(tp, batch.lastOffset());
     },
   });
 }
