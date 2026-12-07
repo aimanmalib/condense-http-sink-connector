@@ -150,6 +150,9 @@ mode = "down";
 c = connector(envC);
 await publish("c.v1", records(1000, 120));
 await sleep(8000); // four times ACK_WAIT
+const during = await consumerInfo("c");
+assert.equal(during.num_ack_pending, 120, "C: the 120 messages are not all in hand during the outage");
+assert.equal(during.num_redelivered, 0, "C: the server redelivered messages during the outage (no in-progress signal)");
 mode = "upC";
 await until("C: 120 records", () => seqs("upC").length >= 120);
 await publish("c.v1", records(1120, 30));
@@ -158,7 +161,6 @@ await sleep(2500); // longer than ACK_WAIT: a message acknowledged too late woul
 await c.stop();
 assert.deepEqual(seqs("upC"), Array.from({ length: 150 }, (_, i) => 1000 + i), "C: not exactly the 150 records, once each, in stream order");
 info = await consumerInfo("c");
-assert.equal(info.num_redelivered, 0, "C: the server redelivered messages during the outage (no in-progress signal)");
 assert.deepEqual([info.num_pending, info.num_ack_pending], [0, 0]);
 console.log(`C ok: 150/150 records once each and in order after an 8 s outage with ACK_WAIT=2s; the server redelivered none`);
 
