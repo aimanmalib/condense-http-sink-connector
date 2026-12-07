@@ -27,6 +27,8 @@
   "author": "Muhammad Aiman",
   "license": "Apache-2.0",
   "dependencies": {
+    "@nats-io/jetstream": "^3.5.0",
+    "@nats-io/transport-node": "^3.5.0",
     "dotenv": "^16.6.1",
     "kafkajs": "^2.2.4"
   },

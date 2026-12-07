@@ -1,4 +1,4 @@
-// Turns Kafka messages into HTTP requests and delivers them. Kafka-free and network-free, so the tests can drive it.
+// Turns broker messages into HTTP requests and delivers them. Broker-free and network-free, so the tests can drive it.
 import { isUtf8 } from "node:buffer";
 
 export class DeliveryError extends Error {}
@@ -46,28 +46,41 @@ function headersToObject(headers) {
   return out;
 }
 
-// One Kafka message as JSON text for the request body. `text` is set when the value was not JSON (used by `single`).
-export function encodeMessage(message, topic, partition, payload) {
+// Where records come from. The sink itself only needs four things from a broker: a label for log lines, the envelope
+// fields of a record, and the `source` and idempotency `key` of a request. Kafka is the default; src/nats.js has its own.
+export function kafkaOrigin(topic, partition) {
+  return {
+    label: `${topic}[${partition}]`,
+    header: "x-kafka-source",
+    meta(message) {
+      const key = decode(message.key);
+      return {
+        topic,
+        partition,
+        offset: message.offset,
+        timestamp: message.timestamp,
+        key: key.text,
+        ...(key.base64 ? { key_encoding: "base64" } : {}),
+        headers: headersToObject(message.headers),
+      };
+    },
+    source: (first, last) => `${topic}/${partition}/${first}-${last}`,
+    key: (first, last) => `${topic}-${partition}-${first}-${last}`,
+  };
+}
+
+// One message as JSON text for the request body. `text` is set when the value was not JSON (used by `single`).
+export function encodeMessage(message, topic, partition, payload, origin = kafkaOrigin(topic, partition)) {
   const value = valueJson(message.value);
   if (payload === "value") return value;
-  const key = decode(message.key);
-  const meta = {
-    topic,
-    partition,
-    offset: message.offset,
-    timestamp: message.timestamp,
-    key: key.text,
-    ...(key.base64 ? { key_encoding: "base64" } : {}),
-    headers: headersToObject(message.headers),
-    ...(value.base64 ? { value_encoding: "base64" } : {}),
-  };
+  const meta = { ...origin.meta(message), ...(value.base64 ? { value_encoding: "base64" } : {}) };
   return { json: `${JSON.stringify(meta).slice(0, -1)},"value":${value.json}}`, text: null };
 }
 
 // Request bodies for one chunk of messages. Each entry carries the messages it covers, so a rejected body can be split
 // and its records sent to the DLQ.
-export function buildRequests(messages, topic, partition, sink) {
-  const items = messages.map((m) => encodeMessage(m, topic, partition, sink.payload));
+export function buildRequests(messages, topic, partition, sink, origin = kafkaOrigin(topic, partition)) {
+  const items = messages.map((m) => encodeMessage(m, topic, partition, sink.payload, origin));
   if (sink.bodyFormat === "single") {
     return items.map((item, i) =>
       withSource(
@@ -76,24 +89,26 @@ export function buildRequests(messages, topic, partition, sink) {
           contentType: item.text === null || item.text === undefined ? "application/json" : "text/plain; charset=utf-8",
           messages: [messages[i]],
         },
-        topic,
-        partition,
+        origin,
       ),
     );
   }
   if (sink.bodyFormat === "json-array") {
-    return [withSource({ body: `[${items.map((i) => i.json).join(",")}]`, contentType: "application/json", messages }, topic, partition)];
+    return [withSource({ body: `[${items.map((i) => i.json).join(",")}]`, contentType: "application/json", messages }, origin)];
   }
   // ndjson: one JSON value per line. Strings are JSON-quoted so a value with a newline cannot split into two records.
-  return [withSource({ body: items.map((i) => i.json).join("\n") + "\n", contentType: "application/x-ndjson", messages }, topic, partition)];
+  return [withSource({ body: items.map((i) => i.json).join("\n") + "\n", contentType: "application/x-ndjson", messages }, origin)];
 }
 
-// `source` (topic/partition/first-last offset) and the idempotency `key` derived from it: equal keys = the same records.
-function withSource(request, topic, partition) {
+// `source` (for Kafka topic/partition/first-last offset) and the idempotency `key` derived from it: equal keys = the same
+// records. `label` names the origin in log lines.
+function withSource(request, origin) {
   const first = request.messages[0].offset;
   const last = request.messages[request.messages.length - 1].offset;
-  request.source = `${topic}/${partition}/${first}-${last}`;
-  request.key = `${topic}-${partition}-${first}-${last}`;
+  request.source = origin.source(first, last);
+  request.sourceHeader = origin.header;
+  request.key = origin.key(first, last);
+  request.label = origin.label;
   return request;
 }
 
@@ -102,6 +117,7 @@ function withSource(request, topic, partition) {
 // broken, not the records: retried with exponential backoff, then DeliveryError, and nothing is committed.
 // `sleep` may throw StoppingError when the connector shuts down.
 export async function deliver(post, request, sink, sleep, topic, partition, beat = async () => {}) {
+  const label = request.label ?? `${topic}[${partition}]`;
   let last = 0;
   for (let attempt = 1; attempt <= sink.retries; attempt++) {
     const answer = await post(request);
@@ -110,23 +126,23 @@ export async function deliver(post, request, sink, sleep, topic, partition, beat
     await beat();
     if (last >= 200 && last < 300) return last;
     if (sink.rejectStatuses.includes(last)) {
-      throw new RejectedError(`${topic}[${partition}] request with ${request.messages.length} record(s) refused with HTTP ${last}`, last);
+      throw new RejectedError(`${label} request with ${request.messages.length} record(s) refused with HTTP ${last}`, last);
     }
     // Backoff, or the endpoint's Retry-After when it asks for longer (capped by RETRY_AFTER_MAX_MS).
     const backoff = sink.retryBackoffMs * 2 ** (attempt - 1);
     if (attempt < sink.retries) await sleep(Math.max(backoff, Math.min(retryAfterMs, sink.retryAfterMaxMs ?? 60000)));
   }
-  throw new DeliveryError(`${topic}[${partition}] endpoint still failing after ${sink.retries} tries (last status ${last || "no answer"})`);
+  throw new DeliveryError(`${label} endpoint still failing after ${sink.retries} tries (last status ${last || "no answer"})`);
 }
 
 // Delivers one chunk. Returns {delivered, rejected} record counts. A rejected multi-record request is resent one record
 // at a time, so only the bad records are dropped. ON_REJECT=stop rethrows the RejectedError for the caller to stop on.
 // `onDone(messages, "delivered" | "rejected")` runs as soon as a request is finished with. Requests finish in offset
 // order, so the caller can mark them done in Kafka at once: what was delivered before a stop or a failure is not sent again.
-export async function sendChunk({ messages, topic, partition, sink, post, sleep, toDlq, log, beat, onDone = () => {} }) {
+export async function sendChunk({ messages, topic, partition, origin = kafkaOrigin(topic, partition), sink, post, sleep, toDlq, log, beat, onDone = () => {} }) {
   let delivered = 0;
   let rejected = 0;
-  const queue = buildRequests(messages, topic, partition, sink);
+  const queue = buildRequests(messages, topic, partition, sink, origin);
   while (queue.length) {
     const request = queue.shift();
     let refused = null;
@@ -143,7 +159,7 @@ export async function sendChunk({ messages, topic, partition, sink, post, sleep,
     }
     if (request.messages.length > 1) {
       log(`${refused.message}; resending its records one by one to find the bad ones`);
-      queue.unshift(...request.messages.map((m) => buildRequests([m], topic, partition, sink)[0]));
+      queue.unshift(...request.messages.map((m) => buildRequests([m], topic, partition, sink, origin)[0]));
       continue;
     }
     if (sink.onReject === "stop") throw refused;
@@ -178,8 +194,8 @@ export function* chunks(messages, size, maxBytes = 0, measure = (m) => (m.value 
 
 // Bytes one record adds to a request body: its encoded JSON (base64 growth, escaping and the envelope included) + 1 separator.
 // `single` sends plain text as is; ndjson and json-array send its escaped JSON string.
-export function recordBytes(message, topic, partition, sink) {
-  const e = encodeMessage(message, topic, partition, sink.payload);
+export function recordBytes(message, topic, partition, sink, origin = kafkaOrigin(topic, partition)) {
+  const e = encodeMessage(message, topic, partition, sink.payload, origin);
   const sent = sink.bodyFormat === "single" ? (e.text ?? e.json) : e.json;
   return Buffer.byteLength(sent) + 1;
 }

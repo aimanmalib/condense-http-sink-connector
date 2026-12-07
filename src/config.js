@@ -28,6 +28,105 @@ function oneOf(env, name, allowed, fallback) {
   return v;
 }
 
+// Go-style durations, as the Condense NATS connectors take them: 500ms, 2s, 1m, 1h. A bare number is seconds.
+function duration(env, name, fallbackMs, minMs = 0) {
+  const raw = (env[name] ?? "").trim();
+  if (!raw) return fallbackMs;
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(raw);
+  if (!m) throw new ConfigError(`${name} must be a duration such as 500ms, 2s or 1m, got "${raw}"`);
+  const ms = Math.round(Number(m[1]) * { ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] || "s"]);
+  if (ms < minMs) throw new ConfigError(`${name} must be at least ${minMs} ms, got "${raw}"`);
+  return ms;
+}
+
+function bool(env, name, fallback = false) {
+  const raw = (env[name] ?? "").trim().toLowerCase();
+  if (!raw) return fallback;
+  if (["true", "1", "t", "yes"].includes(raw)) return true;
+  if (["false", "0", "f", "no"].includes(raw)) return false;
+  throw new ConfigError(`${name} must be true or false, got "${env[name]}"`);
+}
+
+// Inline PEM, possibly with escaped line breaks (a value pasted into a one-line settings field).
+const pem = (raw) => (raw || "").replace(/\\n/g, "\n").trim();
+
+const NATS_AUTH = ["NONE", "JWT_NKEY_FILE", "JWT_NKEY", "NKEY", "TOKEN", "USERNAME_PASSWORD"];
+// One subject token: no spaces, dots or wildcards inside it. `*` and a final `>` are whole tokens.
+function subjects(raw, name) {
+  const out = list(raw);
+  for (const s of out) {
+    const tokens = s.split(".");
+    const bad = tokens.some((t, i) => !t || /[\s]/.test(t) || (t === ">" && i !== tokens.length - 1) || (t.length > 1 && /[*>]/.test(t)));
+    if (bad) throw new ConfigError(`${name} has an invalid subject: "${s}"`);
+  }
+  return out;
+}
+
+// NATS JetStream as the source. The variable names and values are the ones the Condense NATS connectors use
+// (github.com/condense-io/nats-kafka-sink-connector), so one set of settings works for both.
+function nats(env, servers, batchSize) {
+  const missing = ["STREAM_NAME", "STREAM_SUBJECTS", "CONSUMER_NAME"].filter((n) => !(env[n] || "").trim());
+  if (missing.length) throw new ConfigError(`missing required variable(s): ${missing.join(", ")}`);
+  const mechanism = (env.NATS_AUTH_MECHANISM || "NONE").trim();
+  if (!NATS_AUTH.includes(mechanism)) throw new ConfigError(`NATS_AUTH_MECHANISM must be one of ${NATS_AUTH.join(", ")}, got "${env.NATS_AUTH_MECHANISM}"`);
+  const need = {
+    JWT_NKEY: ["NATS_JWT", "NATS_NKEY"],
+    NKEY: ["NATS_USER_SEED"],
+    TOKEN: ["NATS_TOKEN"],
+    USERNAME_PASSWORD: ["NATS_USERNAME", "NATS_PASSWORD"],
+  }[mechanism] || [];
+  const unset = need.filter((n) => !env[n]);
+  if (unset.length) throw new ConfigError(`NATS_AUTH_MECHANISM=${mechanism} needs ${unset.join(" and ")}`);
+  if (mechanism === "JWT_NKEY_FILE" && !env.NATS_CREDS_FILE && !env.NATS_CREDS) {
+    throw new ConfigError("NATS_AUTH_MECHANISM=JWT_NKEY_FILE needs NATS_CREDS_FILE or NATS_CREDS");
+  }
+  if (env.NATS_CREDS_FILE && mechanism !== "JWT_NKEY_FILE") throw new ConfigError("NATS_CREDS_FILE is set but NATS_AUTH_MECHANISM is not JWT_NKEY_FILE");
+
+  const tlsEnabled = bool(env, "NATS_TLS_ENABLED");
+  const tlsMode = (env.NATS_TLS_MODE || "").trim();
+  if (tlsMode && !["ONE_WAY_TLS", "MUTUAL_TLS"].includes(tlsMode)) throw new ConfigError(`NATS_TLS_MODE must be ONE_WAY_TLS or MUTUAL_TLS, got "${env.NATS_TLS_MODE}"`);
+  if (!tlsEnabled && (tlsMode || env.NATS_TLS_CA || env.NATS_TLS_CERT || env.NATS_TLS_KEY)) {
+    throw new ConfigError("NATS_TLS_* is set but NATS_TLS_ENABLED is not true: the connection would not use TLS");
+  }
+  if (tlsMode === "MUTUAL_TLS" && !(env.NATS_TLS_CERT && env.NATS_TLS_KEY)) throw new ConfigError("NATS_TLS_MODE=MUTUAL_TLS needs NATS_TLS_CERT and NATS_TLS_KEY");
+  if (bool(env, "NATS_TLS_INSECURE_SKIP_VERIFY")) {
+    throw new ConfigError("NATS_TLS_INSECURE_SKIP_VERIFY is not supported: give the server's CA in NATS_TLS_CA instead");
+  }
+
+  const ackWaitMs = duration(env, "ACK_WAIT", 60000, 1000);
+  const maxAckPending = int(env, "MAX_ACK_PENDING", Math.max(1000, 4 * batchSize), 1);
+  if (maxAckPending < 3 * batchSize) throw new ConfigError(`MAX_ACK_PENDING must be at least 3 x BATCH_SIZE (${3 * batchSize}): up to three batches are in hand at once`);
+  return {
+    servers,
+    // Logs never show credentials embedded in a URL.
+    safeServers: servers.map((u) => u.replace(/\/\/[^@/]*@/, "//***@")),
+    name: (env.NATS_CLIENT_NAME || "").trim() || "condense-http-sink",
+    stream: env.STREAM_NAME.trim(),
+    subjects: subjects(env.STREAM_SUBJECTS, "STREAM_SUBJECTS"),
+    consumer: env.CONSUMER_NAME.trim(),
+    auth: {
+      mechanism,
+      credsFile: (env.NATS_CREDS_FILE || "").trim(),
+      creds: env.NATS_CREDS || "",
+      jwt: (env.NATS_JWT || "").trim(),
+      nkey: (env.NATS_NKEY || "").trim(),
+      seed: (env.NATS_USER_SEED || "").trim(),
+      token: env.NATS_TOKEN || "",
+      username: env.NATS_USERNAME || "",
+      password: env.NATS_PASSWORD || "",
+    },
+    tls: tlsEnabled
+      ? { ca: pem(env.NATS_TLS_CA), cert: tlsMode === "MUTUAL_TLS" ? pem(env.NATS_TLS_CERT) : "", key: tlsMode === "MUTUAL_TLS" ? pem(env.NATS_TLS_KEY) : "" }
+      : null,
+    ackWaitMs,
+    maxAckPending,
+    deliverPolicy: oneOf(env, "NATS_DELIVER_POLICY", ["all", "last", "new"], "all"),
+    // How long a batch that is not full waits for more messages after its first one. 0 = send what is there.
+    batchMaxWaitMs: duration(env, "BATCH_MAX_WAIT", 0),
+    dlq: bool(env, "DLQ_ENABLED"),
+  };
+}
+
 // RFC 9110 field value: visible ASCII, Latin-1 (obs-text), space and tab. new Headers() lets other control characters
 // through, and fetch then refuses every request.
 const FIELD_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
@@ -35,7 +134,7 @@ const FIELD_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
 const trimHttp = (v) => v.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
 
 // Set by the connector itself; a copy in HTTP_HEADERS would be merged into a broken value or make every request fail.
-const RESERVED_HEADERS = ["content-type", "content-length", "content-encoding", "user-agent", "host", "transfer-encoding", "connection", "x-kafka-source"];
+const RESERVED_HEADERS = ["content-type", "content-length", "content-encoding", "user-agent", "host", "transfer-encoding", "connection", "x-kafka-source", "x-nats-source"];
 
 function headers(raw) {
   if (!raw) return {};
@@ -115,14 +214,29 @@ function statuses(raw) {
 }
 
 export function loadConfig(env, version = "0.0.0") {
-  const brokers = list(env.KAFKA_BROKERS);
+  const natsServers = list(env.NATS_URL);
+  const brokers = list(env.KAFKA_BROKERS || env.KAFKA_BOOTSTRAP_SERVERS);
+  if (natsServers.length && brokers.length) {
+    throw new ConfigError("set NATS_URL or KAFKA_BROKERS, not both: one connector reads from one broker");
+  }
+  // NATS_URL selects NATS JetStream; without it the connector reads Kafka, as it always has.
+  const source = natsServers.length ? "nats" : "kafka";
   const topics = list(env.INPUT_TOPICS || env.INPUT_TOPIC || env.KAFKA_TOPIC);
   const url = (env.HTTP_URL || "").trim();
   const missing = [];
-  if (!brokers.length) missing.push("KAFKA_BROKERS");
-  if (!topics.length) missing.push("INPUT_TOPICS");
+  if (source === "kafka" && !brokers.length) missing.push("KAFKA_BROKERS");
+  if (source === "kafka" && !topics.length) missing.push("INPUT_TOPICS");
   if (!url) missing.push("HTTP_URL");
-  if (missing.length) throw new ConfigError(`missing required variable(s): ${missing.join(", ")}`);
+  if (missing.length) {
+    throw new ConfigError(`missing required variable(s): ${missing.join(", ")}${source === "kafka" && !brokers.length ? " (or NATS_URL to read from NATS JetStream)" : ""}`);
+  }
+  if (source === "nats") {
+    for (const [name, use] of [["DLQ_TOPIC", "DLQ_ENABLED=true"], ["START_FROM", "NATS_DELIVER_POLICY"], ["INPUT_TOPICS", "STREAM_NAME and STREAM_SUBJECTS"]]) {
+      if ((env[name] || "").trim()) throw new ConfigError(`${name} is a Kafka setting; with NATS_URL use ${use}`);
+    }
+  } else if ((env.DLQ_ENABLED || "").trim()) {
+    throw new ConfigError("DLQ_ENABLED is a NATS setting; with Kafka use DLQ_TOPIC");
+  }
 
   let parsedUrl;
   try {
@@ -137,7 +251,11 @@ export function loadConfig(env, version = "0.0.0") {
   const password = env.KAFKA_PASSWORD || "";
   if (Boolean(username) !== Boolean(password)) throw new ConfigError("set both KAFKA_USERNAME and KAFKA_PASSWORD, or neither");
 
+  // BATCH_MAX_MESSAGES is the name the Condense NATS connectors use for the same setting.
+  const batchSize = int(env, env.BATCH_SIZE ? "BATCH_SIZE" : "BATCH_MAX_MESSAGES", 100, 1);
   const cfg = {
+    source,
+    nats: source === "nats" ? nats(env, natsServers, batchSize) : null,
     kafka: {
       brokers,
       clientId: env.KAFKA_CLIENT_ID || "condense-http-sink",
@@ -169,13 +287,14 @@ export function loadConfig(env, version = "0.0.0") {
     sink: {
       bodyFormat: oneOf(env, "BODY_FORMAT", BODY_FORMATS, "ndjson"),
       payload: oneOf(env, "PAYLOAD", PAYLOADS, "value"),
-      batchSize: int(env, "BATCH_SIZE", 100, 1),
+      batchSize,
       batchMaxBytes: int(env, "BATCH_MAX_BYTES", 900000, 0),
       retries: int(env, "RETRIES", 5, 1),
       retryBackoffMs: int(env, "RETRY_BACKOFF_MS", 1000, 0),
       rejectStatuses: statuses(env.REJECT_STATUSES),
       onReject: oneOf(env, "ON_REJECT", ON_REJECT, "drop"),
-      dlqTopic: (env.DLQ_TOPIC || "").trim(),
+      // With NATS a dead letter goes to its own subject plus ".dlq"; the name here is what the log line shows.
+      dlqTopic: source === "nats" ? (bool(env, "DLQ_ENABLED") ? "<subject>.dlq" : "") : (env.DLQ_TOPIC || "").trim(),
       retryAfterMaxMs: int(env, "RETRY_AFTER_MAX_MS", 60000, 0),
       // How long start-up waits for Kafka and the topics before exiting with code 1; 0 = wait for ever.
       startupTimeoutMs: int(env, "STARTUP_TIMEOUT_S", 600, 0) * 1000,
