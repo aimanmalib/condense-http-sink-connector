@@ -1,12 +1,14 @@
 // End-to-end check against a real Kafka broker (not part of `npm test`):
 //   KAFKA_BROKERS=127.0.0.1:9092 node test/e2e.mjs
-// Runs the connector as a child process three times against a local HTTP endpoint:
+// Runs the connector as a child process seven times against a local HTTP endpoint:
 //   A. endpoint answers 503: nothing may be committed;
 //   B. endpoint healthy: every record from A arrives (at-least-once), gzipped and signed, with an idempotency key and the
 //      sink's own User-Agent, and /metrics + /healthz report it;
 //   C. one poison record answered 422 inside an ndjson batch: the batch is resent record by record, the poison lands in the
 //      DLQ, the other nine arrive, nothing from B is resent;
-//   D. ON_REJECT=stop: the connector exits with code 1 on the next poison record instead of retrying forever.
+//   D. ON_REJECT=stop: the connector exits with code 1 on a poison record that follows three good ones in the same batch;
+//      started again, it does not send the three good ones a second time;
+//   E. START_FROM=latest and a new group: records fetched while the endpoint answers 401 still arrive after a restart.
 // Step A also checks that SIGTERM during retries stops the connector within 5 s.
 import { spawn } from "node:child_process";
 import http from "node:http";
@@ -34,7 +36,7 @@ const server = http.createServer((req, res) => {
     const raw = Buffer.concat(body);
     const text = req.headers["content-encoding"] === "gzip" ? gunzipSync(raw).toString() : raw.toString();
     requests.push({ mode, ua: req.headers["user-agent"], ct: req.headers["content-type"], body: text, raw, sig: req.headers["x-signature"], key: req.headers["idempotency-key"] });
-    res.statusCode = mode === "down" ? 503 : text.includes("POISON") ? 422 : 200;
+    res.statusCode = mode === "down" ? 503 : mode === "deny" ? 401 : text.includes("POISON") ? 422 : 200;
     res.end();
   });
 });
@@ -122,17 +124,49 @@ assert.equal(dead[0].value.toString(), "POISON");
 assert.equal(dead[0].headers["x-sink-status"].toString(), "422");
 console.log(`C ok: the batch holding POISON was refused and resent record by record (${poison.length} requests over both partitions); 9 delivered, POISON in the DLQ with x-sink-status 422`);
 
-// D
+// D: three good records and a poison one in the same partition and batch
 mode = "stop";
-await send(["POISON"]);
+await producer.send({ topic, messages: [...["G1", "G2", "G3"].map((g) => ({ key: "d", value: JSON.stringify({ seq: g }) })), { key: "d", value: "POISON" }] });
 c = connector({ ON_REJECT: "stop" });
 const code = await Promise.race([c.exited, sleep(15000).then(() => "timeout")]);
 assert.equal(code, 1, `D: expected exit code 1, got ${code}\n${c.log()}`);
 assert.ok(/ON_REJECT=stop, exiting/.test(c.log()), c.log());
-console.log("D ok: ON_REJECT=stop exited with code 1 on the poison record");
+const goodD = (m) => requests.filter((r) => r.mode === m && /"seq":"G[123]"/.test(r.body)).length;
+assert.ok(goodD("stop") >= 3, `D: the good records were not sent before the stop\n${c.log()}`);
+mode = "after-stop";
+c = connector({});
+for (let i = 0; i < 40 && !requests.some((r) => r.mode === "after-stop" && r.body.includes("POISON")); i++) await sleep(250);
+await sleep(500);
+const { out: logD } = await c.stop();
+assert.ok(requests.some((r) => r.mode === "after-stop" && r.body.includes("POISON")), `D: the restart never reached the poison record\n${logD}`);
+assert.equal(goodD("after-stop"), 0, `D: records delivered before ON_REJECT=stop were sent again after the restart\n${logD}`);
+console.log("D ok: ON_REJECT=stop exited with code 1 after committing the three good records; the restart resent none of them");
+
+// E: START_FROM=latest (the default) and a partition that has never had a 2xx
+const topicE = `${topic}.latest`;
+await admin.createTopics({ topics: [{ topic: topicE, numPartitions: 1 }], waitForLeaders: true });
+const envE = { INPUT_TOPICS: topicE, KAFKA_GROUP_ID: `e2e-latest-${run}`, START_FROM: "latest" };
+mode = "deny";
+c = connector({ ...envE, METRICS_PORT: String(metricsPort + 1) });
+for (let i = 0; i < 80; i++) {
+  if (await fetch(`http://127.0.0.1:${metricsPort + 1}/healthz`).then((r) => r.status === 200, () => false)) break;
+  await sleep(250);
+}
+await sleep(2000); // the group has joined and looked up "latest" (an empty topic: offset 0)
+await producer.send({ topic: topicE, messages: Array.from({ length: 20 }, (_, i) => ({ key: "e", value: JSON.stringify({ seq: 2000 + i }) })) });
+for (let i = 0; i < 40 && !requests.some((r) => r.mode === "deny"); i++) await sleep(250);
+const { out: logE1 } = await c.stop();
+assert.ok(requests.some((r) => r.mode === "deny"), `E: the connector never fetched the records\n${logE1}`);
+mode = "allow";
+c = connector(envE);
+const gotE = () => new Set(requests.filter((r) => r.mode === "allow").flatMap((r) => r.body.trim().split("\n").map((l) => JSON.parse(l).seq)));
+for (let i = 0; i < 60 && gotE().size < 20; i++) await sleep(250);
+const { out: logE2 } = await c.stop();
+assert.equal(gotE().size, 20, `E: ${gotE().size}/20 records fetched while the endpoint answered 401 arrived after the restart\n${logE1}\n${logE2}`);
+console.log("E ok: START_FROM=latest, 20 records refused with 401, then all 20 delivered after a restart");
 
 await producer.disconnect();
-await admin.deleteTopics({ topics: [topic, dlq] }).catch(() => {});
+await admin.deleteTopics({ topics: [topic, dlq, topicE] }).catch(() => {});
 await admin.disconnect();
 server.close();
 console.log("e2e passed");

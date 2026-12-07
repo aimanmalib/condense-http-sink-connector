@@ -121,27 +121,36 @@ export async function deliver(post, request, sink, sleep, topic, partition, beat
 
 // Delivers one chunk. Returns {delivered, rejected} record counts. A rejected multi-record request is resent one record
 // at a time, so only the bad records are dropped. ON_REJECT=stop rethrows the RejectedError for the caller to stop on.
-export async function sendChunk({ messages, topic, partition, sink, post, sleep, toDlq, log, beat }) {
+// `onDone(messages, "delivered" | "rejected")` runs as soon as a request is finished with. Requests finish in offset
+// order, so the caller can mark them done in Kafka at once: what was delivered before a stop or a failure is not sent again.
+export async function sendChunk({ messages, topic, partition, sink, post, sleep, toDlq, log, beat, onDone = () => {} }) {
   let delivered = 0;
   let rejected = 0;
   const queue = buildRequests(messages, topic, partition, sink);
   while (queue.length) {
     const request = queue.shift();
+    let refused = null;
     try {
       await deliver(post, request, sink, sleep, topic, partition, beat);
-      delivered += request.messages.length;
     } catch (err) {
       if (!(err instanceof RejectedError)) throw err;
-      if (request.messages.length > 1) {
-        log(`${err.message}; resending its records one by one to find the bad ones`);
-        queue.unshift(...request.messages.map((m) => buildRequests([m], topic, partition, sink)[0]));
-        continue;
-      }
-      if (sink.onReject === "stop") throw err;
-      rejected += 1;
-      log(`${err.message}; dropped${sink.dlqTopic ? `, copied to ${sink.dlqTopic}` : ""}`);
-      if (sink.dlqTopic) await toDlq(request.messages, err.status, topic, partition);
+      refused = err;
     }
+    if (!refused) {
+      delivered += request.messages.length;
+      onDone(request.messages, "delivered");
+      continue;
+    }
+    if (request.messages.length > 1) {
+      log(`${refused.message}; resending its records one by one to find the bad ones`);
+      queue.unshift(...request.messages.map((m) => buildRequests([m], topic, partition, sink)[0]));
+      continue;
+    }
+    if (sink.onReject === "stop") throw refused;
+    rejected += 1;
+    log(`${refused.message}; dropped${sink.dlqTopic ? `, copied to ${sink.dlqTopic}` : ""}`);
+    if (sink.dlqTopic) await toDlq(request.messages, refused.status, topic, partition);
+    onDone(request.messages, "rejected");
   }
   return { delivered, rejected };
 }

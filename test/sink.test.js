@@ -495,8 +495,8 @@ test("sign/verify: keys with dots cannot be shifted into the body (replay probe 
   assert.equal(verify("s", body, h, { key: "orders.eu-0-5-6", now }), true);
   // the 0.4.0 attack: move bytes of the body into the key
   assert.equal(verify("s", Buffer.from('65}\n{"speed":50}\n'), h, { key: 'orders.eu-0-5-6.{"speed":44', now }), false);
-  // and the other way round
-  assert.equal(verify("s", Buffer.from('6.{"speed":44.65}\n{"speed":50}\n'), h, { key: "orders.eu-0-5", now }), false);
+  // and the other way round: move the key's bytes after its first dot into the body
+  assert.equal(verify("s", Buffer.from('eu-0-5-6.{"speed":44.65}\n{"speed":50}\n'), h, { key: "orders", now }), false);
   for (const t of ["²", "1e9", "-1", "1".repeat(13), " 1800000000"]) {
     assert.equal(verify("s", body, `t=${t},v1=${"a".repeat(64)}`, { key: "k", now }), false, t);
   }
@@ -528,4 +528,73 @@ test("startup: ILLEGAL_SASL_STATE is recoverable (kafkajs reconnects), so start-
   const { permanentKafkaError } = await import("../src/startup.js");
   const { KafkaJSProtocolError } = (await import("kafkajs")).default ?? (await import("kafkajs"));
   assert.equal(permanentKafkaError(new KafkaJSProtocolError({ type: "ILLEGAL_SASL_STATE", code: 34, retriable: false, message: "x" })), false);
+});
+
+test("waiter: no abort listener is left behind after a wait, and a stop ends a wait at once", async () => {
+  const { waiter } = await import("../src/wait.js");
+  const { StoppingError } = await import("../src/sink.js");
+  const { getEventListeners } = await import("node:events");
+  const ac = new AbortController();
+  let beats = 0;
+  const wait = waiter(ac.signal, async () => beats++, 2);
+  for (let i = 0; i < 20; i++) await wait(5);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0, "listeners piled up on the stop signal");
+  assert.ok(beats >= 20);
+  const t0 = Date.now();
+  const long = waiter(ac.signal, async () => {}, 3000)(60000);
+  setTimeout(() => ac.abort(), 20);
+  await assert.rejects(long, StoppingError);
+  assert.ok(Date.now() - t0 < 1000, "stop did not end the wait");
+});
+
+test("sendChunk: reports each request when it is done, in offset order, so what was delivered before a stop can be committed", async () => {
+  const done = [];
+  await assert.rejects(
+    sendChunk({
+      messages: [msg(1, '{"n":1}'), msg(2, '{"n":2}'), msg(3, "BAD"), msg(4, '{"n":4}')],
+      topic: "t",
+      partition: 0,
+      sink: sink({ onReject: "stop" }),
+      post: async (req) => (req.body.includes("BAD") ? 422 : 200),
+      sleep: noSleep,
+      toDlq: noSleep,
+      log: () => {},
+      onDone: (ms, outcome) => done.push([ms.map((m) => m.offset).join(","), outcome]),
+    }),
+    RejectedError,
+  );
+  assert.deepEqual(done, [["1", "delivered"], ["2", "delivered"]]);
+  const dropped = [];
+  const r = await sendChunk({
+    messages: [msg(5, '{"n":5}'), msg(6, "BAD")],
+    topic: "t",
+    partition: 0,
+    sink: sink(),
+    post: async (req) => (req.body.includes("BAD") ? 422 : 200),
+    sleep: noSleep,
+    toDlq: noSleep,
+    log: () => {},
+    onDone: (ms, outcome) => dropped.push([ms.map((m) => m.offset).join(","), outcome]),
+  });
+  assert.deepEqual(r, { delivered: 1, rejected: 1 });
+  assert.deepEqual(dropped, [["5", "delivered"], ["6", "rejected"]]);
+});
+
+test("oauth: an access token that is not a valid header value is refused without printing it", async () => {
+  const f = async (url, opts) =>
+    String(url).endsWith("/token")
+      ? new Response(JSON.stringify({ access_token: "SECRET-TOKEN\nline2", expires_in: 3600 }), { status: 200 })
+      : globalThis.fetch(url, opts);
+  const cfg = loadConfig({ ...base, HTTP_URL: "http://127.0.0.1:9/in", OAUTH2_TOKEN_URL: "http://127.0.0.1:9/token", OAUTH2_CLIENT_ID: "i", OAUTH2_CLIENT_SECRET: "s" });
+  const logs = [];
+  const a = await httpPoster(cfg.http, f, undefined, (l) => logs.push(l))({ body: "{}\n", contentType: "application/x-ndjson" });
+  assert.equal(a.status, 0);
+  assert.ok(!logs.join(" ").includes("SECRET-TOKEN"), logs.join(" "));
+  assert.match(logs.join(" "), /not a valid header value/);
+});
+
+test("config: a user agent that is not a valid header value, or a token URL with credentials, is refused at start", () => {
+  assert.throws(() => loadConfig({ ...base, HTTP_USER_AGENT: "sink \u2603" }), /HTTP_USER_AGENT/);
+  const o = { ...base, OAUTH2_TOKEN_URL: "https://id:pw@auth.example.com/token", OAUTH2_CLIENT_ID: "i", OAUTH2_CLIENT_SECRET: "s" };
+  assert.throws(() => loadConfig(o), /OAUTH2_TOKEN_URL/);
 });

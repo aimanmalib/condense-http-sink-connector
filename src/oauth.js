@@ -53,6 +53,8 @@ export class TokenSource {
     if (!res.ok || typeof body.access_token !== "string") {
       throw new TokenError(`token endpoint answered HTTP ${res.status}${typeof body.error === "string" ? ` (${body.error.slice(0, 60)})` : ""}`);
     }
+    // fetch would refuse such a token and quote it in its error message, which would end up in the log.
+    if (!/^[\x21-\x7e]+$/.test(body.access_token)) throw new TokenError("token endpoint answered an access token that is not a valid header value");
     const ttl = Number(body.expires_in) > 0 ? Number(body.expires_in) * 1000 : 300000;
     this.token = body.access_token;
     // Refresh a little early: 60 s before expiry, or half the lifetime for short-lived tokens.

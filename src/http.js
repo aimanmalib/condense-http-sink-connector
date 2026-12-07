@@ -62,7 +62,15 @@ export function httpPoster(http, fetchImpl = globalThis.fetch, stopSignal = unde
       return { status: res.status, retryAfterMs: retryAfterMs(res.headers.get("retry-after")), ms: performance.now() - started, attempts };
     } catch (err) {
       if (!stopSignal?.aborted) {
-        const why = err instanceof TokenError ? err.message : `${err.name}: ${err.cause?.code || err.cause?.message || err.message}`;
+        // A TypeError without a cause is fetch refusing the request itself, and its message quotes the header value it refused.
+        const why =
+          err instanceof TokenError
+            ? err.message
+            : err.cause
+              ? `${err.name}: ${err.cause.code || err.cause.message}`
+              : err.name === "TypeError"
+                ? "TypeError: fetch refused to build the request"
+                : `${err.name}: ${err.message}`;
         log(`request to ${http.safeUrl} got no answer (${why})`);
       }
       return { status: 0, retryAfterMs: 0, ms: performance.now() - started, attempts };

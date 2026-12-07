@@ -1,5 +1,5 @@
 // Quickstart producer: five vehicles writing telematics records to Kafka, one record every 200 ms.
-import { Kafka, logLevel } from "kafkajs";
+import { Kafka, logLevel, Partitioners } from "kafkajs";
 
 const topic = process.env.TOPIC || "telematics";
 const kafka = new Kafka({ clientId: "quickstart-producer", brokers: [process.env.KAFKA_BROKERS || "kafka:9092"], logLevel: logLevel.WARN });
@@ -8,7 +8,7 @@ await admin.connect();
 await admin.createTopics({ topics: [{ topic, numPartitions: 2 }], waitForLeaders: true });
 await admin.disconnect();
 
-const producer = kafka.producer();
+const producer = kafka.producer({ createPartitioner: Partitioners.DefaultPartitioner });
 await producer.connect();
 const vehicles = Array.from({ length: 5 }, (_, i) => ({ id: `TRUCK_00${i + 1}`, lat: 12.97 + i / 100, lon: 77.59 + i / 100, speed: 40 + i * 5 }));
 console.log(`writing to ${topic}`);

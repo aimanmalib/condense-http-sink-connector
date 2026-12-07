@@ -75,10 +75,15 @@ function headerName(env, name, fallback) {
 function oauth2(env) {
   const tokenUrl = (env.OAUTH2_TOKEN_URL || "").trim();
   if (!tokenUrl) return null;
+  let parsed;
   try {
-    if (!["http:", "https:"].includes(new URL(tokenUrl).protocol)) throw new Error();
+    parsed = new URL(tokenUrl);
+    if (!["http:", "https:"].includes(parsed.protocol)) throw new Error();
   } catch {
     throw new ConfigError("OAUTH2_TOKEN_URL must be an http(s) URL");
+  }
+  if (parsed.username || parsed.password) {
+    throw new ConfigError("OAUTH2_TOKEN_URL cannot carry a user name or password; use OAUTH2_CLIENT_ID and OAUTH2_CLIENT_SECRET");
   }
   const clientId = env.OAUTH2_CLIENT_ID || "";
   const clientSecret = env.OAUTH2_CLIENT_SECRET || "";
@@ -173,6 +178,11 @@ export function loadConfig(env, version = "0.0.0") {
       host: (env.METRICS_HOST || "0.0.0.0").trim(),
     },
   };
+  try {
+    new Headers({ "user-agent": cfg.http.userAgent });
+  } catch {
+    throw new ConfigError("HTTP_USER_AGENT is not a valid header value (printable Latin-1 only)");
+  }
   if (cfg.http.hmacSecret && !cfg.http.signatureHeader) {
     throw new ConfigError("HMAC_SECRET is set but SIGNATURE_HEADER is none: requests would be signed into no header");
   }

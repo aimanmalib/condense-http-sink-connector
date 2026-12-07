@@ -2,12 +2,13 @@
 // Offsets are committed only after the endpoint answers 2xx (at-least-once delivery).
 import "dotenv/config";
 import { readFileSync } from "node:fs";
-import { Kafka, logLevel } from "kafkajs";
+import { Kafka, logLevel, Partitioners } from "kafkajs";
 import { loadConfig, ConfigError } from "./src/config.js";
 import { httpPoster } from "./src/http.js";
 import { chunks, recordBytes, sendChunk, RejectedError, StoppingError } from "./src/sink.js";
 import { Metrics, serveMetrics } from "./src/metrics.js";
 import { permanentKafkaError } from "./src/startup.js";
+import { waiter } from "./src/wait.js";
 
 const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
@@ -34,7 +35,7 @@ const kafka = new Kafka({
 });
 
 const consumer = kafka.consumer({ groupId: cfg.kafka.groupId });
-const producer = cfg.sink.dlqTopic ? kafka.producer() : null;
+const producer = cfg.sink.dlqTopic ? kafka.producer({ createPartitioner: Partitioners.DefaultPartitioner }) : null;
 const stopping = new AbortController(); // aborts in-flight requests and retry waits on shutdown
 const metrics = new Metrics(version);
 const httpPost = httpPoster(cfg.http, globalThis.fetch, stopping.signal, log);
@@ -44,6 +45,8 @@ async function post(request) {
   return answer;
 }
 const totals = { delivered: 0, rejected: 0 };
+// Partitions whose start position this process has committed since the group last formed (see eachBatch).
+const pinned = new Set();
 
 async function toDlq(messages, status, topic, partition) {
   await producer.send({
@@ -54,25 +57,6 @@ async function toDlq(messages, status, topic, partition) {
       headers: { ...m.headers, "x-sink-status": String(status), "x-sink-source": `${topic}/${partition}/${m.offset}` },
     })),
   });
-}
-
-// Waits between retries in slices of at most 3 s, sending a group heartbeat after each slice so a long backoff does not
-// get the consumer evicted, and gives up at once when the connector is stopping.
-function waiter(heartbeat) {
-  return async (ms) => {
-    let left = ms;
-    do {
-      if (stopping.signal.aborted) throw new StoppingError("stopping");
-      const slice = Math.min(left, 3000);
-      await new Promise((resolve) => {
-        const t = setTimeout(resolve, slice);
-        stopping.signal.addEventListener("abort", () => (clearTimeout(t), resolve()), { once: true });
-      });
-      left -= slice;
-      await heartbeat();
-    } while (left > 0);
-    if (stopping.signal.aborted) throw new StoppingError("stopping");
-  };
 }
 
 // Retries a start-up step while Kafka or the topic is not there yet (common when the connector starts first), up to
@@ -114,37 +98,48 @@ async function main() {
 
   await consumer.run({
     eachBatchAutoResolve: false,
-    eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary, isRunning, isStale }) => {
+    eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary, uncommittedOffsets, isRunning, isStale }) => {
+      // A partition with no committed offset starts where START_FROM says, but kafkajs keeps that position in memory only:
+      // after a restart or a rebalance it would look up "latest" again and skip every record it fetched and could not
+      // deliver. Committing the offset of the first record of the first batch, which is not sent yet, pins the position.
+      const tp = `${batch.topic}/${batch.partition}`;
+      if (!pinned.has(tp) && batch.messages.length) {
+        await commitOffsetsIfNecessary({ topics: [{ topic: batch.topic, partitions: [{ partition: batch.partition, offset: batch.messages[0].offset }] }] });
+        pinned.add(tp);
+      }
       const measure = (m) => recordBytes(m, batch.topic, batch.partition, cfg.sink);
       for (const chunk of chunks(batch.messages, cfg.sink.batchSize, cfg.sink.batchMaxBytes, measure)) {
         if (!isRunning() || isStale() || stopping.signal.aborted) return;
-        let r;
         try {
-          r = await sendChunk({
+          await sendChunk({
             messages: chunk,
             topic: batch.topic,
             partition: batch.partition,
             sink: cfg.sink,
             post,
-            sleep: waiter(heartbeat),
+            sleep: waiter(stopping.signal, heartbeat),
             toDlq,
             log,
             beat: heartbeat,
+            onDone: (messages, outcome) => {
+              const n = messages.length;
+              totals[outcome] += n;
+              metrics.records(batch.topic, outcome === "delivered" ? n : 0, outcome === "rejected" ? n : 0);
+              resolveOffset(messages[n - 1].offset);
+            },
           });
         } catch (err) {
           if (err instanceof StoppingError || stopping.signal.aborted) return; // not committed: sent again after restart
           if (err instanceof RejectedError) {
-            // ON_REJECT=stop: keep what was delivered, then exit so the failure is visible instead of retried forever.
-            await commitOffsetsIfNecessary().catch(() => undefined);
+            // ON_REJECT=stop: commit what was delivered, up to the bad record, then exit so the failure is visible instead of
+            // retried for ever. (Called without offsets, kafkajs commits only on an auto-commit interval, which is off.)
+            await commitOffsetsIfNecessary(uncommittedOffsets()).catch((e) => log(`commit before exit failed: ${e.message}`));
             log(`${err.message}; ON_REJECT=stop, exiting. Fix the record or the endpoint, or set ON_REJECT=drop.`);
             process.exit(1);
           }
           throw err; // DeliveryError: kafkajs restarts the consumer from the last committed offset
         }
-        totals.delivered += r.delivered;
-        totals.rejected += r.rejected;
-        metrics.records(batch.topic, r.delivered, r.rejected);
-        resolveOffset(chunk[chunk.length - 1].offset);
+        resolveOffset(chunk[chunk.length - 1].offset); // every request of the chunk was delivered or dropped (onDone did it already)
         await heartbeat();
       }
     },
@@ -162,7 +157,10 @@ async function shutdown(signal) {
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 
-consumer.on(consumer.events.GROUP_JOIN, () => (metrics.up = true));
+consumer.on(consumer.events.GROUP_JOIN, () => {
+  metrics.up = true;
+  pinned.clear();
+});
 for (const e of [consumer.events.DISCONNECT, consumer.events.STOP]) consumer.on(e, () => (metrics.up = false));
 consumer.on(consumer.events.CRASH, ({ payload }) => {
   metrics.up = false;
