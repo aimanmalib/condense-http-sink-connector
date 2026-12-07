@@ -1,6 +1,8 @@
 // Turns Kafka messages into HTTP requests and delivers them. Kafka-free and network-free, so the tests can drive it.
+import { isUtf8 } from "node:buffer";
 
 export class DeliveryError extends Error {}
+export class StoppingError extends Error {}
 export class RejectedError extends Error {
   constructor(message, status) {
     super(message);
@@ -8,25 +10,39 @@ export class RejectedError extends Error {
   }
 }
 
+// Bytes as text when they are valid UTF-8, otherwise base64 (Avro, Protobuf, binary keys), so nothing is lost.
+function decode(buf) {
+  if (buf === null || buf === undefined) return { text: null, base64: false };
+  if (!Buffer.isBuffer(buf)) return { text: String(buf), base64: false };
+  return isUtf8(buf) ? { text: buf.toString("utf8"), base64: false } : { text: buf.toString("base64"), base64: true };
+}
+
 // A record value as JSON text. Valid JSON is passed through as written, so numbers beyond 2^53 or "1.10" reach the
 // endpoint unchanged; only line breaks (always whitespace in valid JSON) become spaces so one record stays on one line.
-// Anything else (plain text, bytes) becomes a JSON string. A null value (tombstone) is `null`.
+// Other text becomes a JSON string, binary a base64 JSON string. A null value (tombstone) is `null`.
 function valueJson(buf) {
-  if (buf === null || buf === undefined) return { json: "null", text: null };
-  const text = Buffer.isBuffer(buf) ? buf.toString("utf8") : String(buf);
-  try {
-    JSON.parse(text);
-    return { json: text.trim().replace(/[\r\n]+/g, " "), text: null };
-  } catch {
-    return { json: JSON.stringify(text), text };
+  const { text, base64 } = decode(buf);
+  if (text === null) return { json: "null", text: null, base64 };
+  if (!base64) {
+    try {
+      JSON.parse(text);
+      return { json: text.trim().replace(/[\r\n]+/g, " "), text: null, base64 };
+    } catch {
+      // not JSON: falls through to a JSON string
+    }
   }
+  return { json: JSON.stringify(text), text, base64 };
+}
+
+function headerValue(v) {
+  if (Array.isArray(v)) return v.map(headerValue);
+  if (v === undefined || v === null) return null;
+  return Buffer.isBuffer(v) ? decode(v).text : String(v);
 }
 
 function headersToObject(headers) {
   const out = {};
-  for (const [k, v] of Object.entries(headers || {})) {
-    out[k] = Buffer.isBuffer(v) ? v.toString("utf8") : v === undefined || v === null ? null : String(v);
-  }
+  for (const [k, v] of Object.entries(headers || {})) out[k] = headerValue(v);
   return out;
 }
 
@@ -34,24 +50,28 @@ function headersToObject(headers) {
 export function encodeMessage(message, topic, partition, payload) {
   const value = valueJson(message.value);
   if (payload === "value") return value;
+  const key = decode(message.key);
   const meta = {
     topic,
     partition,
     offset: message.offset,
     timestamp: message.timestamp,
-    key: message.key === null || message.key === undefined ? null : message.key.toString("utf8"),
+    key: key.text,
+    ...(key.base64 ? { key_encoding: "base64" } : {}),
     headers: headersToObject(message.headers),
+    ...(value.base64 ? { value_encoding: "base64" } : {}),
   };
   return { json: `${JSON.stringify(meta).slice(0, -1)},"value":${value.json}}`, text: null };
 }
 
-// Request bodies for one chunk of messages. Each entry carries the messages it covers, so a rejected body can go to the DLQ.
+// Request bodies for one chunk of messages. Each entry carries the messages it covers, so a rejected body can be split
+// and its records sent to the DLQ.
 export function buildRequests(messages, topic, partition, sink) {
   const items = messages.map((m) => encodeMessage(m, topic, partition, sink.payload));
   if (sink.bodyFormat === "single") {
     return items.map((item, i) => ({
       body: item.text ?? item.json,
-      contentType: item.text === null ? "application/json" : "text/plain; charset=utf-8",
+      contentType: item.text === null || item.text === undefined ? "application/json" : "text/plain; charset=utf-8",
       messages: [messages[i]],
     }));
   }
@@ -62,37 +82,44 @@ export function buildRequests(messages, topic, partition, sink) {
   return [{ body: items.map((i) => i.json).join("\n") + "\n", contentType: "application/x-ndjson", messages }];
 }
 
-export function isRetryable(status) {
-  return status === 0 || status === 408 || status === 429 || status >= 500;
-}
-
-// Posts one request. 2xx = done. Network errors, 408, 429 and 5xx are retried with exponential backoff, then DeliveryError
-// (the caller does not commit, so the messages come back after a restart). Any other status = RejectedError: the request
-// itself is wrong, and retrying it would block the partition forever.
-export async function deliver(post, request, { retries, retryBackoffMs }, sleep, topic, partition) {
+// Posts one request. 2xx = done. A status in `rejectStatuses` (default 400, 422) = RejectedError: this request's records
+// are bad. Everything else (no answer, 3xx, 401, 403, 404, 408, 413, 429, 5xx) means the endpoint or its configuration is
+// broken, not the records: retried with exponential backoff, then DeliveryError, and nothing is committed.
+// `sleep` may throw StoppingError when the connector shuts down.
+export async function deliver(post, request, sink, sleep, topic, partition, beat = async () => {}) {
   let last = 0;
-  for (let attempt = 1; attempt <= retries; attempt++) {
+  for (let attempt = 1; attempt <= sink.retries; attempt++) {
     last = await post(request);
+    await beat();
     if (last >= 200 && last < 300) return last;
-    if (!isRetryable(last)) {
-      throw new RejectedError(`${topic}[${partition}] request with ${request.messages.length} message(s) refused with HTTP ${last}`, last);
+    if (sink.rejectStatuses.includes(last)) {
+      throw new RejectedError(`${topic}[${partition}] request with ${request.messages.length} record(s) refused with HTTP ${last}`, last);
     }
-    if (attempt < retries) await sleep(retryBackoffMs * 2 ** (attempt - 1));
+    if (attempt < sink.retries) await sleep(sink.retryBackoffMs * 2 ** (attempt - 1));
   }
-  throw new DeliveryError(`${topic}[${partition}] endpoint still failing after ${retries} tries (last status ${last || "network error"})`);
+  throw new DeliveryError(`${topic}[${partition}] endpoint still failing after ${sink.retries} tries (last status ${last || "no answer"})`);
 }
 
-// Delivers one chunk. Returns {delivered, rejected} message counts. ON_REJECT=stop rethrows the rejection.
-export async function sendChunk({ messages, topic, partition, sink, post, sleep, toDlq, log }) {
+// Delivers one chunk. Returns {delivered, rejected} record counts. A rejected multi-record request is resent one record
+// at a time, so only the bad records are dropped. ON_REJECT=stop rethrows the RejectedError for the caller to stop on.
+export async function sendChunk({ messages, topic, partition, sink, post, sleep, toDlq, log, beat }) {
   let delivered = 0;
   let rejected = 0;
-  for (const request of buildRequests(messages, topic, partition, sink)) {
+  const queue = buildRequests(messages, topic, partition, sink);
+  while (queue.length) {
+    const request = queue.shift();
     try {
-      await deliver(post, request, sink, sleep, topic, partition);
+      await deliver(post, request, sink, sleep, topic, partition, beat);
       delivered += request.messages.length;
     } catch (err) {
-      if (!(err instanceof RejectedError) || sink.onReject === "stop") throw err;
-      rejected += request.messages.length;
+      if (!(err instanceof RejectedError)) throw err;
+      if (request.messages.length > 1) {
+        log(`${err.message}; resending its records one by one to find the bad ones`);
+        queue.unshift(...request.messages.map((m) => buildRequests([m], topic, partition, sink)[0]));
+        continue;
+      }
+      if (sink.onReject === "stop") throw err;
+      rejected += 1;
       log(`${err.message}; dropped${sink.dlqTopic ? `, copied to ${sink.dlqTopic}` : ""}`);
       if (sink.dlqTopic) await toDlq(request.messages, err.status, topic, partition);
     }

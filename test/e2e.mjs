@@ -3,7 +3,10 @@
 // Runs the connector as a child process three times against a local HTTP endpoint:
 //   A. endpoint answers 503: nothing may be committed;
 //   B. endpoint healthy: every record from A arrives (at-least-once), with the sink's own User-Agent;
-//   C. one poison record answered 422 in single mode: it is dropped to the DLQ, the rest arrive, nothing from B is resent.
+//   C. one poison record answered 422 inside an ndjson batch: the batch is resent record by record, the poison lands in the
+//      DLQ, the other nine arrive, nothing from B is resent;
+//   D. ON_REJECT=stop: the connector exits with code 1 on the next poison record instead of retrying forever.
+// Step A also checks that SIGTERM during retries stops the connector within 5 s.
 import { spawn } from "node:child_process";
 import http from "node:http";
 import assert from "node:assert/strict";
@@ -45,23 +48,34 @@ function connector(extra) {
   let out = "";
   child.stdout.on("data", (d) => (out += d));
   child.stderr.on("data", (d) => (out += d));
-  return { stop: async () => { child.kill("SIGTERM"); await new Promise((r) => child.on("exit", r)); return out; } };
+  const exited = new Promise((r) => child.on("exit", (code) => r(code)));
+  return {
+    exited,
+    log: () => out,
+    stop: async () => {
+      const t0 = Date.now();
+      child.kill("SIGTERM");
+      await exited;
+      return { out, ms: Date.now() - t0 };
+    },
+  };
 }
 const seqs = (mode_) => requests.filter((r) => r.mode === mode_).flatMap((r) => r.body.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)?.seq ?? JSON.parse(l)));
 
 // A
 await send(Array.from({ length: 250 }, (_, seq) => JSON.stringify({ seq, vehicleId: `V${seq % 5}`, speed: seq % 120 })));
-let c = connector({});
+let c = connector({ RETRY_BACKOFF_MS: "2000" });
 await sleep(6000);
-const logA = await c.stop();
+const { out: logA, ms: stopA } = await c.stop();
 assert.ok(requests.length > 0, "A: the connector never reached the endpoint");
-console.log(`A ok: ${requests.length} requests, all answered 503`);
+assert.ok(stopA < 5000, `A: SIGTERM during retries took ${stopA} ms`);
+console.log(`A ok: ${requests.length} requests, all answered 503; stopped ${stopA} ms after SIGTERM`);
 
 // B
 mode = "up";
 c = connector({});
 for (let i = 0; i < 40 && new Set(seqs("up")).size < 250; i++) await sleep(250);
-const logB = await c.stop();
+const { out: logB } = await c.stop();
 const got = new Set(seqs("up"));
 assert.equal(got.size, 250, `B: ${got.size}/250 records arrived\n${logA}\n${logB}`);
 const upReqs = requests.filter((r) => r.mode === "up");
@@ -71,13 +85,15 @@ console.log(`B ok: 250/250 records in ${upReqs.length} requests (${seqs("up").le
 // C
 mode = "poison";
 await send([...Array.from({ length: 9 }, (_, i) => JSON.stringify({ seq: 1000 + i })), "POISON"]);
-c = connector({ BODY_FORMAT: "single", DLQ_TOPIC: dlq });
-for (let i = 0; i < 40 && requests.filter((r) => r.mode === "poison").length < 10; i++) await sleep(250);
+c = connector({ DLQ_TOPIC: dlq });
+const good = () => new Set(requests.filter((r) => r.mode === "poison" && !r.body.includes("POISON")).flatMap((r) => r.body.trim().split("\n").map((l) => JSON.parse(l).seq)));
+for (let i = 0; i < 40 && good().size < 9; i++) await sleep(250);
 await sleep(500);
-const logC = await c.stop();
+const { out: logC } = await c.stop();
 const poison = requests.filter((r) => r.mode === "poison");
-assert.equal(poison.length, 10, `C: expected 10 requests (no resend of B), got ${poison.length}\n${logC}`);
-assert.ok(/HTTP 422.*copied to/.test(logC), logC);
+assert.deepEqual([...good()].sort(), Array.from({ length: 9 }, (_, i) => 1000 + i), logC);
+assert.ok(poison.every((r) => !r.body.includes('"seq":0,')), "C: records from B were resent");
+assert.ok(/one by one/.test(logC) && /HTTP 422.*copied to/.test(logC), logC);
 const dlqConsumer = kafka.consumer({ groupId: `e2e-dlq-${run}` });
 await dlqConsumer.connect();
 await dlqConsumer.subscribe({ topic: dlq, fromBeginning: true });
@@ -88,7 +104,16 @@ await dlqConsumer.disconnect();
 assert.equal(dead.length, 1);
 assert.equal(dead[0].value.toString(), "POISON");
 assert.equal(dead[0].headers["x-sink-status"].toString(), "422");
-console.log(`C ok: 9 delivered one by one, POISON in ${dlq} with x-sink-status 422, nothing from B resent`);
+console.log(`C ok: the batch holding POISON was refused and resent record by record (${poison.length} requests over both partitions); 9 delivered, POISON in the DLQ with x-sink-status 422`);
+
+// D
+mode = "stop";
+await send(["POISON"]);
+c = connector({ ON_REJECT: "stop" });
+const code = await Promise.race([c.exited, sleep(15000).then(() => "timeout")]);
+assert.equal(code, 1, `D: expected exit code 1, got ${code}\n${c.log()}`);
+assert.ok(/ON_REJECT=stop, exiting/.test(c.log()), c.log());
+console.log("D ok: ON_REJECT=stop exited with code 1 on the poison record");
 
 await producer.disconnect();
 await admin.deleteTopics({ topics: [topic, dlq] }).catch(() => {});

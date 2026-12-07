@@ -28,6 +28,9 @@ function oneOf(env, name, allowed, fallback) {
   return v;
 }
 
+// Set by the connector itself; a copy in HTTP_HEADERS would be merged into a broken value or make every request fail.
+const RESERVED_HEADERS = ["content-type", "content-length", "user-agent", "host", "transfer-encoding", "connection"];
+
 function headers(raw) {
   if (!raw) return {};
   let parsed;
@@ -37,10 +40,31 @@ function headers(raw) {
     throw new ConfigError('HTTP_HEADERS must be a JSON object, e.g. {"Authorization":"Bearer ..."}');
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ConfigError("HTTP_HEADERS must be a JSON object");
+  const out = {};
   for (const [k, v] of Object.entries(parsed)) {
+    const name = k.toLowerCase();
     if (typeof v !== "string") throw new ConfigError(`HTTP_HEADERS value for "${k}" must be a string`);
+    if (RESERVED_HEADERS.includes(name)) {
+      throw new ConfigError(`HTTP_HEADERS cannot set "${k}"${name === "user-agent" ? " (use HTTP_USER_AGENT)" : ""}`);
+    }
+    if (name in out) throw new ConfigError(`HTTP_HEADERS sets "${k}" twice`);
+    out[name] = v;
   }
-  return parsed;
+  try {
+    new Headers(out);
+  } catch {
+    throw new ConfigError("HTTP_HEADERS has an invalid header name or value");
+  }
+  return out;
+}
+
+function statuses(raw) {
+  const list = (raw || "400,422").split(",").map((s) => s.trim()).filter(Boolean);
+  const out = list.map(Number);
+  if (!out.length || out.some((n) => !Number.isInteger(n) || n < 400 || n > 499 || n === 408 || n === 429)) {
+    throw new ConfigError(`REJECT_STATUSES must be 4xx codes other than 408 and 429, got "${raw}"`);
+  }
+  return out;
 }
 
 export function loadConfig(env, version = "0.0.0") {
@@ -60,6 +84,7 @@ export function loadConfig(env, version = "0.0.0") {
     throw new ConfigError("HTTP_URL is not a valid URL");
   }
   if (!["http:", "https:"].includes(parsedUrl.protocol)) throw new ConfigError("HTTP_URL must start with http:// or https://");
+  if (parsedUrl.username || parsedUrl.password) throw new ConfigError("HTTP_URL cannot carry a user name or password; use HTTP_HEADERS");
 
   const username = env.KAFKA_USERNAME || "";
   const password = env.KAFKA_PASSWORD || "";
@@ -73,7 +98,7 @@ export function loadConfig(env, version = "0.0.0") {
       username,
       password,
       saslMechanism: oneOf(env, "KAFKA_SASL_MECHANISM", ["scram-sha-512", "scram-sha-256", "plain"], "scram-sha-512"),
-      ssl: (env.KAFKA_SSL || "false").toLowerCase() === "true",
+      ssl: oneOf(env, "KAFKA_SSL", ["true", "false"], "false") === "true",
       topics,
       fromBeginning: oneOf(env, "START_FROM", ["latest", "earliest"], "latest") === "earliest",
     },
@@ -93,6 +118,7 @@ export function loadConfig(env, version = "0.0.0") {
       batchSize: int(env, "BATCH_SIZE", 100, 1),
       retries: int(env, "RETRIES", 5, 1),
       retryBackoffMs: int(env, "RETRY_BACKOFF_MS", 1000, 0),
+      rejectStatuses: statuses(env.REJECT_STATUSES),
       onReject: oneOf(env, "ON_REJECT", ON_REJECT, "drop"),
       dlqTopic: (env.DLQ_TOPIC || "").trim(),
     },
