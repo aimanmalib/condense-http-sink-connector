@@ -18,11 +18,18 @@ Library connectors are written for it; a connector that only read Kafka did not 
   `ACK_WAIT` causes no redeliveries (end-to-end step 3).
 - Requests from NATS carry `x-nats-source: <stream>/<first>-<last sequence>` and an idempotency key derived from it;
   `PAYLOAD=envelope` sends `{stream, subject, sequence, timestamp, headers, value}`.
-- New end-to-end suite `test/e2e-nats.mjs` (eight steps against a real NATS server) in CI; four mutations of the NATS
+- New end-to-end suite `test/e2e-nats.mjs` (ten steps against a real NATS server) in CI; four mutations of the NATS
   path each fail the step that guards them.
-- Kafka: nothing changes in behaviour. `KAFKA_BOOTSTRAP_SERVERS` and `BATCH_MAX_MESSAGES` are accepted as other names
-  for `KAFKA_BROKERS` and `BATCH_SIZE`. The Kafka code moved from `index.js` to `src/kafka.js` unchanged; the Kafka
-  unit tests and end-to-end steps pass as before.
+- `DLQ_ENABLED=true` is checked at start: a stream with limits retention must capture `<subject>.dlq`, otherwise the
+  connector stops with the reason. In a work-queue or interest stream the dead letter would be deleted.
+- Credentials inside `NATS_URL` are refused at start (the client library ignores them); a deleted consumer or stream,
+  or an unexpected error, ends the connector with exit code 1 instead of leaving it idle.
+- Kafka: delivery does not change. The Kafka code moved from `index.js` to `src/kafka.js`; its unit tests and
+  end-to-end steps pass as before. `KAFKA_BOOTSTRAP_SERVERS` and `BATCH_MAX_MESSAGES` are accepted as other names for
+  `KAFKA_BROKERS` and `BATCH_SIZE`. One new refusal: an environment that sets both `KAFKA_BROKERS` and `NATS_URL` must
+  also set `SOURCE=kafka` or `SOURCE=nats`.
+- These points come from an independent review of the NATS path before release (two findings that could lose a dead
+  letter or log a credential, six smaller ones); each has a test.
 - Not supported on NATS: `NATS_TLS_INSECURE_SKIP_VERIFY` (refused at start). Not done yet: a run inside a Condense
   workspace on the Embedded NATS JetStream Broker.
 

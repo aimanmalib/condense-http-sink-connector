@@ -34,7 +34,7 @@ jobs:
         env:
           KAFKA_BROKERS: 127.0.0.1:9092
       # A service container cannot be given arguments, and JetStream is a server argument.
-      - run: docker run -d --name nats-e2e -p 4222:4222 nats:2 -js --user e2e --pass e2e-pass && sleep 3
+      - run: docker run -d --name nats-e2e -p 4222:4222 nats:2.15.3 -js --user e2e --pass e2e-pass
       - run: node test/e2e-nats.mjs
         env:
           NATS_URL: nats://127.0.0.1:4222

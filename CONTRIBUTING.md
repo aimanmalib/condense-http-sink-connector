@@ -16,7 +16,7 @@ docker run -d --rm --name kafka -p 9092:9092 \
 KAFKA_BROKERS=127.0.0.1:9092 node test/e2e.mjs   # end to end
 
 # the NATS path: a NATS server with JetStream and one user
-docker run -d --rm --name nats-e2e -p 4222:4222 nats:2 -js --user e2e --pass e2e-pass
+docker run -d --rm --name nats-e2e -p 4222:4222 nats:2.15.3 -js --user e2e --pass e2e-pass
 NATS_URL=nats://127.0.0.1:4222 node test/e2e-nats.mjs
 ```
 

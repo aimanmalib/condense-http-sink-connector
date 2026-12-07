@@ -1,5 +1,5 @@
 // End-to-end check against a real NATS server with JetStream (not part of `npm test`):
-//   docker run -d --name nats-e2e -p 4222:4222 nats:2 -js --user e2e --pass e2e-pass
+//   docker run -d --name nats-e2e -p 4222:4222 nats:2.15.3 -js --user e2e --pass e2e-pass
 //   NATS_URL=nats://127.0.0.1:4222 node test/e2e-nats.mjs
 // Runs the connector as a child process against a local HTTP endpoint, signed in with a user name and password:
 //   A. endpoint answers 503: nothing may be acknowledged, and SIGTERM during the retries stops the connector within 5 s;
@@ -14,7 +14,10 @@
 //      endpoint answers 401 still arrive after a restart;
 //   G. the connector is killed (SIGKILL) with messages in hand: the next start waits for the server to hand them
 //      back and sends them before newer messages;
-//   H. a wrong password stops the connector at once with a message that names the settings to fix.
+//   H. a wrong password stops the connector at once with a message that names the settings to fix;
+//   I. DLQ_ENABLED where a dead letter would be lost stops the start: no stream captures <subject>.dlq, or the stream
+//      that does is a work queue (an acknowledged message is deleted there);
+//   J. the consumer is deleted while the connector runs: it exits with code 1 instead of idling behind a healthy /healthz.
 import { spawn } from "node:child_process";
 import http from "node:http";
 import assert from "node:assert/strict";
@@ -33,7 +36,8 @@ const run = Date.now();
 const stream = `E2E_${run}`;
 const root = `e2e.${run}`;
 
-const nc = await connect({ servers: natsUrl, authenticator: usernamePasswordAuthenticator(user, pass) });
+// waitOnFirstConnect: the server may still be starting (CI starts it one step earlier).
+const nc = await connect({ servers: natsUrl, authenticator: usernamePasswordAuthenticator(user, pass), waitOnFirstConnect: true });
 const jsm = await jetstreamManager(nc);
 const js = jetstream(nc);
 await jsm.streams.add({ name: stream, subjects: [`${root}.>`] });
@@ -245,7 +249,35 @@ assert.match(c.log(), /fix NATS_AUTH_MECHANISM, its credentials or the user's pe
 assert.ok(!c.log().includes("wrong"), "H: the password is in the log");
 console.log("H ok: a wrong password stops the connector with exit code 1 and a message naming the settings to fix");
 
-await jsm.streams.delete(stream);
+// I
+await jsm.streams.add({ name: `${stream}_ONE`, subjects: [`one.${run}.a`] });
+await jsm.streams.add({ name: `${stream}_WQ`, subjects: [`wq.${run}.>`], retention: "workqueue" });
+c = connector({ STREAM_NAME: `${stream}_ONE`, STREAM_SUBJECTS: `one.${run}.a`, CONSUMER_NAME: "i1", DLQ_ENABLED: "true" });
+let codeI = await Promise.race([c.exited, sleep(15000).then(() => "still running")]);
+if (codeI === "still running") await c.stop();
+assert.equal(codeI, 1, `I: DLQ_ENABLED started although no stream captures the dead-letter subject:\n${c.log()}`);
+assert.match(c.log(), new RegExp(`no stream captures one\\.${run}\\.a\\.dlq`));
+c = connector({ STREAM_NAME: `${stream}_WQ`, STREAM_SUBJECTS: `wq.${run}.>`, CONSUMER_NAME: "i2", DLQ_ENABLED: "true" });
+codeI = await Promise.race([c.exited, sleep(15000).then(() => "still running")]);
+if (codeI === "still running") await c.stop();
+assert.equal(codeI, 1, `I: DLQ_ENABLED started on a work-queue stream:\n${c.log()}`);
+assert.match(c.log(), /has workqueue retention, which deletes them/);
+await assert.rejects(jsm.consumers.info(`${stream}_WQ`, "i2"), /not found/, "I: a consumer was created before the refusal");
+console.log("I ok: DLQ_ENABLED refuses to start when no stream captures <subject>.dlq, and on a work-queue stream");
+
+// J
+mode = "upJ";
+c = connector({ STREAM_SUBJECTS: `${root}.j.>`, CONSUMER_NAME: "j", METRICS_PORT: String(metricsPort + 2) });
+await until("J: connector up", () => fetch(`http://127.0.0.1:${metricsPort + 2}/healthz`).then((r) => r.status === 200, () => false));
+await publish("j.v1", records(6000, 3));
+await until("J: 3 records", () => seqs("upJ").length >= 3);
+await jsm.consumers.delete(stream, "j");
+const codeJ = await Promise.race([c.exited, sleep(60000).then(() => "still running")]);
+if (codeJ === "still running") await c.stop();
+assert.equal(codeJ, 1, `J: the connector kept running after its consumer was deleted:\n${c.log().slice(-600)}`);
+console.log("J ok: 3/3 records, then the consumer is deleted and the connector exits with code 1");
+
+for (const name of [stream, `${stream}_ONE`, `${stream}_WQ`]) await jsm.streams.delete(name);
 await nc.close();
 server.closeAllConnections();
 server.close();

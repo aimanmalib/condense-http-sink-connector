@@ -64,7 +64,11 @@ function subjects(raw, name) {
 
 // NATS JetStream as the source. The variable names and values are the ones the Condense NATS connectors use
 // (github.com/condense-io/nats-kafka-sink-connector), so one set of settings works for both.
-function nats(env, servers, batchSize) {
+function nats(env, servers, batchSize, warnings) {
+  // The client library ignores a user name, password or token inside the URL, and a URL in a log line would show it.
+  if (servers.some((u) => u.includes("@"))) {
+    throw new ConfigError("NATS_URL cannot carry a user name, password or token; use NATS_AUTH_MECHANISM with NATS_USERNAME and NATS_PASSWORD, or NATS_TOKEN");
+  }
   const missing = ["STREAM_NAME", "STREAM_SUBJECTS", "CONSUMER_NAME"].filter((n) => !(env[n] || "").trim());
   if (missing.length) throw new ConfigError(`missing required variable(s): ${missing.join(", ")}`);
   const mechanism = (env.NATS_AUTH_MECHANISM || "NONE").trim();
@@ -89,6 +93,9 @@ function nats(env, servers, batchSize) {
     throw new ConfigError("NATS_TLS_* is set but NATS_TLS_ENABLED is not true: the connection would not use TLS");
   }
   if (tlsMode === "MUTUAL_TLS" && !(env.NATS_TLS_CERT && env.NATS_TLS_KEY)) throw new ConfigError("NATS_TLS_MODE=MUTUAL_TLS needs NATS_TLS_CERT and NATS_TLS_KEY");
+  if (tlsMode !== "MUTUAL_TLS" && (env.NATS_TLS_CERT || env.NATS_TLS_KEY)) {
+    warnings.push("NATS_TLS_CERT and NATS_TLS_KEY are ignored: no client certificate is presented unless NATS_TLS_MODE=MUTUAL_TLS");
+  }
   if (bool(env, "NATS_TLS_INSECURE_SKIP_VERIFY")) {
     throw new ConfigError("NATS_TLS_INSECURE_SKIP_VERIFY is not supported: give the server's CA in NATS_TLS_CA instead");
   }
@@ -98,8 +105,6 @@ function nats(env, servers, batchSize) {
   if (maxAckPending < batchSize) throw new ConfigError(`MAX_ACK_PENDING must be at least BATCH_SIZE (${batchSize}), or a batch could never fill`);
   return {
     servers,
-    // Logs never show credentials embedded in a URL.
-    safeServers: servers.map((u) => u.replace(/\/\/[^@/]*@/, "//***@")),
     name: (env.NATS_CLIENT_NAME || "").trim() || "condense-http-sink",
     stream: env.STREAM_NAME.trim(),
     subjects: subjects(env.STREAM_SUBJECTS, "STREAM_SUBJECTS"),
@@ -216,11 +221,16 @@ function statuses(raw) {
 export function loadConfig(env, version = "0.0.0") {
   const natsServers = list(env.NATS_URL);
   const brokers = list(env.KAFKA_BROKERS || env.KAFKA_BOOTSTRAP_SERVERS);
-  if (natsServers.length && brokers.length) {
-    throw new ConfigError("set NATS_URL or KAFKA_BROKERS, not both: one connector reads from one broker");
+  // NATS_URL selects NATS JetStream; without it the connector reads Kafka, as it always has. A platform may set both
+  // for every connector: then SOURCE says which one this connector reads.
+  const chosen = (env.SOURCE || "").trim().toLowerCase();
+  if (chosen && !["kafka", "nats"].includes(chosen)) throw new ConfigError(`SOURCE must be kafka or nats, got "${env.SOURCE}"`);
+  if (!chosen && natsServers.length && brokers.length) {
+    throw new ConfigError("both NATS_URL and KAFKA_BROKERS are set: set SOURCE=nats or SOURCE=kafka to say which one this connector reads");
   }
-  // NATS_URL selects NATS JetStream; without it the connector reads Kafka, as it always has.
-  const source = natsServers.length ? "nats" : "kafka";
+  if (chosen === "nats" && !natsServers.length) throw new ConfigError("SOURCE=nats needs NATS_URL");
+  const source = chosen || (natsServers.length ? "nats" : "kafka");
+  const warnings = [];
   const topics = list(env.INPUT_TOPICS || env.INPUT_TOPIC || env.KAFKA_TOPIC);
   const url = (env.HTTP_URL || "").trim();
   const missing = [];
@@ -234,7 +244,7 @@ export function loadConfig(env, version = "0.0.0") {
     for (const [name, use] of [["DLQ_TOPIC", "DLQ_ENABLED=true"], ["START_FROM", "NATS_DELIVER_POLICY"], ["INPUT_TOPICS", "STREAM_NAME and STREAM_SUBJECTS"]]) {
       if ((env[name] || "").trim()) throw new ConfigError(`${name} is a Kafka setting; with NATS_URL use ${use}`);
     }
-  } else if ((env.DLQ_ENABLED || "").trim()) {
+  } else if (bool(env, "DLQ_ENABLED")) {
     throw new ConfigError("DLQ_ENABLED is a NATS setting; with Kafka use DLQ_TOPIC");
   }
 
@@ -255,7 +265,8 @@ export function loadConfig(env, version = "0.0.0") {
   const batchSize = int(env, env.BATCH_SIZE ? "BATCH_SIZE" : "BATCH_MAX_MESSAGES", 100, 1);
   const cfg = {
     source,
-    nats: source === "nats" ? nats(env, natsServers, batchSize) : null,
+    warnings,
+    nats: source === "nats" ? nats(env, natsServers, batchSize, warnings) : null,
     kafka: {
       brokers,
       clientId: env.KAFKA_CLIENT_ID || "condense-http-sink",

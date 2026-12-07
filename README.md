@@ -73,7 +73,8 @@ In Condense, publish this repository (or your fork) as an **Output Connector** a
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `KAFKA_BROKERS` | required for Kafka | Comma-separated broker addresses. `KAFKA_BOOTSTRAP_SERVERS` is accepted too. Setting `NATS_URL` instead selects NATS JetStream (next section); setting both is refused. |
+| `KAFKA_BROKERS` | required for Kafka | Comma-separated broker addresses. `KAFKA_BOOTSTRAP_SERVERS` is accepted too. Setting `NATS_URL` instead selects NATS JetStream (next section). |
+| `SOURCE` | none | `kafka` or `nats`. Only needed when both `KAFKA_BROKERS` and `NATS_URL` are set (a platform may set both for every connector): it says which one this connector reads. Both set without it is refused. |
 | `INPUT_TOPICS` | required for Kafka | Comma-separated topics to read. `INPUT_TOPIC` and `KAFKA_TOPIC` are accepted too. |
 | `HTTP_URL` | required | Endpoint, `http://` or `https://`, without a user name or password. Logs show only its origin, since a path or query can hold a token. |
 | `KAFKA_USERNAME` / `KAFKA_PASSWORD` | none | SASL credentials. Set both or neither. |
@@ -116,19 +117,19 @@ Set `NATS_URL` instead of `KAFKA_BROKERS`. The names and values are those of the
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `NATS_URL` | required for NATS | Server URL, or several separated by commas. A user name or password inside it is masked in the logs. |
+| `NATS_URL` | required for NATS | Server URL, or several separated by commas. A user name, password or token inside it is refused at start: the client library would ignore it. Use `NATS_AUTH_MECHANISM`. |
 | `STREAM_NAME` | required | The stream to read. It must exist: the connector looks it up and never creates or changes it. |
 | `STREAM_SUBJECTS` | required | Comma-separated subjects to read, wildcards allowed (`telemetry.>`). The connector checks at start that the stream captures each of them and stops with the stream's own subjects in the message if not. |
 | `CONSUMER_NAME` | required | Durable pull consumer. The connector creates it when it is missing (explicit acknowledgement, unlimited redelivery) and keeps its subjects, `ACK_WAIT` and `MAX_ACK_PENDING` up to date. An existing consumer continues where it stopped. Give each connector its own. |
 | `NATS_DELIVER_POLICY` | `all` | Where a new consumer starts: `all` (the stream's first message), `last` or `new`. Ignored once the consumer exists. |
 | `NATS_AUTH_MECHANISM` | `NONE` | `NONE`, `USERNAME_PASSWORD` (`NATS_USERNAME`, `NATS_PASSWORD`), `TOKEN` (`NATS_TOKEN`), `NKEY` (`NATS_USER_SEED`), `JWT_NKEY` (`NATS_JWT`, `NATS_NKEY`) or `JWT_NKEY_FILE` (`NATS_CREDS_FILE`, or the file's content in `NATS_CREDS`). Compared exactly as written. Credentials are never logged. |
 | `NATS_TLS_ENABLED` | `false` | TLS to the server. `NATS_TLS_CA` adds a private CA (PEM text, `\n` for line breaks is accepted); without it the system's CAs are used. |
-| `NATS_TLS_MODE` | none | `MUTUAL_TLS` presents `NATS_TLS_CERT` and `NATS_TLS_KEY` (PEM text). `NATS_TLS_INSECURE_SKIP_VERIFY` is not supported and is refused. |
+| `NATS_TLS_MODE` | none | `MUTUAL_TLS` presents `NATS_TLS_CERT` and `NATS_TLS_KEY` (PEM text); without it they are ignored, with a warning in the log. `NATS_TLS_INSECURE_SKIP_VERIFY` is not supported and is refused. |
 | `NATS_CLIENT_NAME` | `condense-http-sink` | Client name the server shows in its monitoring. |
 | `ACK_WAIT` | `60s` | How long the server waits for an acknowledgement before it hands a message out again (`500ms`, `30s`, `2m`). While a message waits for the endpoint, the connector tells the server three times per `ACK_WAIT` that it is still working on it. |
 | `MAX_ACK_PENDING` | `1000`, or 4 × `BATCH_SIZE` if larger | Most messages the server hands out before they are acknowledged. This is also the most the connector holds in memory while the endpoint is down. |
 | `BATCH_MAX_WAIT` | `0s` | How long a batch that is not full waits for more messages after its first one. `0s` sends what is there at once; batches fill by themselves while an earlier request is in flight. |
-| `DLQ_ENABLED` | `false` | `true` stores a refused record on its own subject plus `.dlq` (`orders.created` → `orders.created.dlq`) with headers `Dlq-Original-Subject`, `Dlq-Original-Stream`, `Dlq-Original-Stream-Sequence`, `Dlq-Original-Consumer`, `Dlq-Original-Timestamp`, `Dlq-Delivery-Attempts` and `Dlq-Failure-Reason`, waits for the stream to confirm it, and only then terminates the original. A stream must capture those subjects (`orders.>` does, `orders.*` does not). Subjects ending in `.dlq` are never sent to the endpoint while this is on. |
+| `DLQ_ENABLED` | `false` | `true` stores a refused record on its own subject plus `.dlq` (`orders.created` → `orders.created.dlq`) with headers `Dlq-Original-Subject`, `Dlq-Original-Stream`, `Dlq-Original-Stream-Sequence`, `Dlq-Original-Consumer`, `Dlq-Original-Timestamp`, `Dlq-Delivery-Attempts` and `Dlq-Failure-Reason`, waits for the stream to confirm it, and only then terminates the original. A stream with limits retention must capture those subjects (`orders.>` does, `orders.*` does not); the connector checks this at start and stops otherwise, because a work-queue or interest stream would delete the dead letter. Subjects ending in `.dlq` are never sent to the endpoint while this is on. |
 
 How delivery works on NATS:
 
@@ -241,7 +242,7 @@ CI runs all three, the last two against a single-node Kafka service and a NATS s
 
 Moving the offset commit before the HTTP call makes step 2 fail with records missing; dropping the commit of the start position makes steps 5 and 6 fail.
 
-The NATS end-to-end run does the same against a NATS server (2.15 in the last run), signed in with a user name and password:
+The NATS end-to-end run does the same against a NATS server (2.15.3), signed in with a user name and password:
 
 1. The endpoint answers 503: no message may be acknowledged, and `SIGTERM` during the retries must stop the connector within 5 seconds.
 2. The endpoint recovers: all 250 records arrive exactly once and in stream order, gzipped and signed, with `x-nats-source` and the idempotency key; `/metrics` and `/healthz` report them and the consumer has nothing left.
@@ -251,6 +252,8 @@ The NATS end-to-end run does the same against a NATS server (2.15 in the last ru
 6. `NATS_DELIVER_POLICY=new` with a new consumer: older messages are not sent, and 20 messages fetched while the endpoint answers 401 arrive after a restart.
 7. The connector is killed (`SIGKILL`) with 30 messages in hand and 10 newer ones are published: the restart sends the 30 first, then the 10.
 8. A wrong password stops the connector with exit code 1 and a message that names the settings to fix.
+9. `DLQ_ENABLED=true` where a dead letter would be lost stops the start: no stream captures `<subject>.dlq`, or the stream that does is a work queue.
+10. The consumer is deleted while the connector runs: it exits with code 1.
 
 Acknowledging a message before the HTTP call makes step 1 fail; dropping the in-progress signal makes step 3 fail; sending dead letters like any other message makes step 4 fail (the stream fills with dead letters of dead letters); not waiting for the previous run's messages makes step 2 fail with records out of order.
 
@@ -262,7 +265,9 @@ Acknowledging a message before the HTTP call makes step 1 fail; dropping the in-
 - Kafka deletes records older than the topic's retention whether they were sent or not. If the endpoint stays down longer than that, the connector resumes at the oldest record left with `START_FROM=earliest`, and at the newest with `START_FROM=latest`, skipping the rest. Keep retention longer than the outages you plan for, and use `earliest` when no record may be skipped.
 - Within one partition, records are sent in order, one partition batch at a time (the kafkajs default).
 - One endpoint per connector. Run one connector per endpoint, each with its own `KAFKA_GROUP_ID` or `CONSUMER_NAME`.
-- NATS: run one instance per `CONSUMER_NAME`. Two instances on one consumer both deliver, but the order between them is not kept, and each start waits up to `ACK_WAIT` for messages the other one holds.
+- NATS: run one instance per `CONSUMER_NAME`. Two instances on one consumer both deliver, but the order between them is not kept, and each start waits up to `ACK_WAIT` plus 5 seconds for messages the other one holds. The same wait happens when a message the previous run held was deleted by the stream's limits in the meantime.
+- NATS: acknowledgements sent while the connection is down are lost. Within one run the connector recognises the copies the server sends again and does not send them to the endpoint twice; after a restart in that state (`ON_REJECT=stop` included) the endpoint can see them again.
+- NATS: a consumer or stream that is deleted, and any error the connector does not expect, ends it with exit code 1, so that the platform restarts it and shows the reason.
 - NATS: stream order is kept as long as the server does not hand a message out a second time. It does that when the connection is lost for longer than `ACK_WAIT`, and then a message can reach the endpoint twice or after a newer one. `PAYLOAD=envelope` carries the stream sequence for endpoints that must sort or dedupe.
 - NATS: the idempotency key names the first and last sequence of a request. After a restart the same records can be grouped into different requests, so the key only matches when the batch is the same; with `BODY_FORMAT=single` it is one key per record.
 - NATS: a stream with limits (age, size, count) deletes messages whether they were sent or not, like Kafka retention. A work-queue or interest stream keeps them until they are acknowledged.

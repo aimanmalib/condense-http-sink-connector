@@ -7,6 +7,12 @@ import { waiter } from "./wait.js";
 
 export const DLQ_SUFFIX = ".dlq";
 
+// A dead letter that could not be stored: the record stays in the stream and is tried again.
+export class DlqError extends Error {}
+
+// One subject that a pattern matches, to ask the server which stream would capture it.
+export const sampleSubject = (pattern) => pattern.split(".").map((t) => (t === "*" || t === ">" ? "x" : t)).join(".");
+
 // Does a stream subject (may hold wildcards) capture everything `wanted` (may hold wildcards too) can match?
 export function covers(streamSubject, wanted) {
   const s = streamSubject.split(".");
@@ -208,9 +214,9 @@ export function connectOptions(nats, authenticators) {
 }
 
 // Errors that waiting will not fix: they need a person (credentials, permissions).
-const permanent = (err) => /authorization|authentication|permission|invalid (jwt|nkey|credentials)|user authentication/i.test(`${err?.name} ${err?.message}`);
+const permanent = (err) => /authorization|authentication|permission|invalid (jwt|nkey|credentials|seed)|nkeys|unable to parse credentials/i.test(`${err?.name} ${err?.message}`);
 
-export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
+export async function runNats({ cfg, log, metrics, post, stopping, totals, onStop }) {
   const { connect, credsAuthenticator, jwtAuthenticator, nkeyAuthenticator, tokenAuthenticator, usernamePasswordAuthenticator, headers, nanos } =
     await import("@nats-io/transport-node");
   const { jetstream, jetstreamManager, AckPolicy } = await import("@nats-io/jetstream");
@@ -235,7 +241,7 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
   }
 
   const options = connectOptions(nats, { credsAuthenticator, jwtAuthenticator, nkeyAuthenticator, tokenAuthenticator, usernamePasswordAuthenticator });
-  const nc = await untilReady(`NATS at ${nats.safeServers.join(", ")}`, () => connect(options));
+  const nc = await untilReady(`NATS at ${nats.servers.join(", ")}`, () => connect(options));
   const jsm = await untilReady("JetStream", () => jetstreamManager(nc));
   const js = jetstream(nc);
 
@@ -246,25 +252,46 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
     throw new Error(`stream ${nats.stream} (subjects ${(stream.config.subjects || []).join(", ")}) does not capture ${uncovered.join(", ")}: fix STREAM_SUBJECTS or the stream`);
   }
 
+  // A dead letter is only safe in a stream that keeps it: one that captures <subject>.dlq and has limits retention.
+  // (In a work-queue or interest stream the acknowledgement that keeps this connector from sending its own dead letters
+  // again would delete them.) Checked now, not when the first bad record arrives.
+  if (nats.dlq) {
+    for (const wantedSubject of nats.subjects) {
+      const dead = `${sampleSubject(wantedSubject)}${DLQ_SUFFIX}`;
+      let name;
+      try {
+        name = await jsm.streams.find(dead);
+      } catch {
+        throw new Error(`DLQ_ENABLED: no stream captures ${dead}, where a dead letter of ${wantedSubject} would go. Add that subject (or a pattern ending in ">") to a stream with limits retention.`);
+      }
+      const retention = name === nats.stream ? stream.config.retention : (await jsm.streams.info(name)).config.retention;
+      if (retention !== "limits") {
+        throw new Error(`DLQ_ENABLED: stream ${name} would hold the dead letters of ${wantedSubject} but has ${retention} retention, which deletes them. Dead letters need a stream with limits retention.`);
+      }
+    }
+  }
+
   // The durable consumer is the connector's own: created when missing, its settings brought up to date otherwise.
   // max_deliver stays unlimited: a message is given up on by the connector (HTTP 400/422), never by a redelivery count.
   const filter = nats.subjects.length === 1 ? { filter_subject: nats.subjects[0] } : { filter_subjects: nats.subjects };
   const wanted = { ack_wait: nanos(nats.ackWaitMs), max_ack_pending: nats.maxAckPending, max_deliver: -1, ...filter };
-  let existing = null;
-  try {
-    existing = await jsm.consumers.info(nats.stream, nats.consumer);
-  } catch (err) {
-    if (!/not found/i.test(err.message)) throw err;
-  }
+  const existing = await untilReady(`consumer ${nats.consumer}`, () =>
+    jsm.consumers.info(nats.stream, nats.consumer).catch((err) => {
+      if (/not found/i.test(err.message)) return null;
+      throw err;
+    }),
+  );
   if (!existing) {
-    await jsm.consumers.add(nats.stream, { durable_name: nats.consumer, ack_policy: AckPolicy.Explicit, deliver_policy: nats.deliverPolicy, ...wanted });
+    await untilReady(`consumer ${nats.consumer}`, () =>
+      jsm.consumers.add(nats.stream, { durable_name: nats.consumer, ack_policy: AckPolicy.Explicit, deliver_policy: nats.deliverPolicy, ...wanted }),
+    );
     log(`created durable consumer ${nats.consumer} on ${nats.stream} (deliver policy ${nats.deliverPolicy})`);
   } else {
     if (existing.config.ack_policy !== AckPolicy.Explicit) {
       throw new Error(`consumer ${nats.consumer} exists with ack policy "${existing.config.ack_policy}"; this connector needs "explicit". Use another CONSUMER_NAME.`);
     }
     if (existing.config.deliver_subject) throw new Error(`consumer ${nats.consumer} is a push consumer; this connector needs a pull consumer. Use another CONSUMER_NAME.`);
-    await jsm.consumers.update(nats.stream, nats.consumer, wanted);
+    await untilReady(`consumer ${nats.consumer}`, () => jsm.consumers.update(nats.stream, nats.consumer, wanted));
     log(`using durable consumer ${nats.consumer} on ${nats.stream}; it continues where it stopped (${existing.num_pending} waiting, ${existing.num_ack_pending} unacknowledged)`);
   }
   const consumer = await js.consumers.get(nats.stream, nats.consumer);
@@ -277,7 +304,9 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
   // when that many messages are unacknowledged.
   const inbox = new Inbox(nats.maxAckPending);
   let skipped = 0;
-  const messages = await consumer.consume({ max_messages: sink.batchSize, expires: 30000 });
+  // abort_on_missing_resource: a deleted consumer or stream ends the iterator (and with it the connector) instead of
+  // being retried for ever behind a healthy-looking /healthz.
+  const messages = await consumer.consume({ max_messages: sink.batchSize, expires: 30000, abort_on_missing_resource: true });
   metrics.up = true;
   log(`sending ${nats.stream} (${nats.subjects.join(", ")}) to ${cfg.http.method} ${cfg.http.safeUrl} as ${sink.bodyFormat}, batch ${sink.batchSize}`);
 
@@ -321,6 +350,7 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
       if (nats.dlq && m.subject.endsWith(DLQ_SUFFIX)) {
         m.ack();
         if (skipped++ === 0) log(`subjects ending in ${DLQ_SUFFIX} are dead letters and are not sent to the endpoint`);
+        if (release && m.seq <= owed.upTo && --owed.count <= 0) release("all of them are back");
         continue;
       }
       const pushed = await inbox.push(toMessage(m));
@@ -336,7 +366,9 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
       for (const [name, value] of dlqHeaders(m, nats.stream, nats.consumer, status)) h.append(name, value);
       // The stream's answer is waited for: only a stored dead letter lets the original be terminated. The message id
       // makes a second try (after a lost answer) land on the first copy.
-      await js.publish(`${m.subject}${DLQ_SUFFIX}`, m.value, { headers: h, msgID: `dlq-${nats.stream}-${m.seq}`, timeout: 10000 });
+      await js.publish(`${m.subject}${DLQ_SUFFIX}`, m.value, { headers: h, msgID: `dlq-${nats.stream}-${m.seq}`, timeout: 10000 }).catch((err) => {
+        throw new DlqError(`${m.subject}${DLQ_SUFFIX}: ${err.message}`);
+      });
     }
   }
 
@@ -375,10 +407,16 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
               log(`${err.message}; ON_REJECT=stop, exiting. Fix the record or the endpoint, or set ON_REJECT=drop.`);
               process.exit(1);
             }
+            // Anything else (an acknowledgement on a closed connection, a bug) ends the connector: the platform
+            // restarts it and the server hands the unacknowledged messages out again.
             if (err instanceof DeliveryError) log(`${err.message}; trying again, nothing is acknowledged meanwhile`);
-            else {
-              log(`dead-letter publish failed (${err.message}); the record stays in ${nats.stream} and is tried again. Does a stream capture <subject>${DLQ_SUFFIX}?`);
-              await sleep(sink.retryBackoffMs || 1000);
+            else if (err instanceof DlqError) log(`dead letter not stored (${err.message}); the record stays in ${nats.stream} and is tried again`);
+            else throw err;
+            // A pause between rounds even when RETRY_BACKOFF_MS is 0, so a dead endpoint is not hammered.
+            try {
+              await sleep(Math.max(sink.retryBackoffMs, 1000));
+            } catch {
+              return; // stopping
             }
           }
         }
@@ -401,5 +439,6 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
     await nc.drain().catch(() => undefined);
   }
 
-  return { done: Promise.all([reader, sender]), stop };
+  onStop(stop);
+  return { done: Promise.all([reader, sender]) };
 }

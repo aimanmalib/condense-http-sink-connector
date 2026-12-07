@@ -29,13 +29,14 @@ async function post(request) {
   return answer;
 }
 const totals = { delivered: 0, rejected: 0 };
-let source = null;
+const stops = []; // what each source wants done before the process leaves
+for (const warning of cfg.warnings) log(`warning: ${warning}`);
 
 async function shutdown(signal) {
   if (stopping.signal.aborted) return;
   log(`${signal}: stopping (delivered ${totals.delivered}, rejected ${totals.rejected})`);
   stopping.abort();
-  if (source) await source.stop();
+  for (const stop of stops) await stop();
   process.exit(0);
 }
 process.on("SIGINT", () => shutdown("SIGINT"));
@@ -48,7 +49,7 @@ async function main() {
   }
   // Only the client of the broker in use is loaded.
   const { run } = cfg.source === "nats" ? { run: (await import("./src/nats.js")).runNats } : { run: (await import("./src/kafka.js")).runKafka };
-  source = await run({ cfg, log, metrics, post, stopping, totals });
+  const source = await run({ cfg, log, metrics, post, stopping, totals, onStop: (stop) => stops.push(stop) });
   await source.done;
 }
 

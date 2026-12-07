@@ -2,7 +2,7 @@
 // holds undelivered messages, and the settings. test/e2e-nats.mjs runs the whole connector against a real server.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { covers, toMessage, dlqHeaders, natsOrigin, Inbox, connectOptions } from "../src/nats.js";
+import { covers, toMessage, dlqHeaders, natsOrigin, Inbox, connectOptions, sampleSubject } from "../src/nats.js";
 import { buildRequests, sendChunk } from "../src/sink.js";
 import { loadConfig, ConfigError } from "../src/config.js";
 
@@ -231,10 +231,9 @@ test("delivered records are acknowledged, a refused one is terminated after its 
 });
 
 test("settings: NATS_URL selects NATS and uses the names of the Condense NATS connectors", () => {
-  const cfg = loadConfig({ ...base, NATS_URL: "nats://user:secret@a:4222, nats://b:4222", STREAM_SUBJECTS: "telemetry.>, alerts.*", ACK_WAIT: "30s", BATCH_MAX_WAIT: "250ms", BATCH_MAX_MESSAGES: "50", NATS_DELIVER_POLICY: "new", DLQ_ENABLED: "true" });
+  const cfg = loadConfig({ ...base, NATS_URL: "nats://a:4222, nats://b:4222", STREAM_SUBJECTS: "telemetry.>, alerts.*", ACK_WAIT: "30s", BATCH_MAX_WAIT: "250ms", BATCH_MAX_MESSAGES: "50", NATS_DELIVER_POLICY: "new", DLQ_ENABLED: "true" });
   assert.equal(cfg.source, "nats");
-  assert.deepEqual(cfg.nats.servers, ["nats://user:secret@a:4222", "nats://b:4222"]);
-  assert.deepEqual(cfg.nats.safeServers, ["nats://***@a:4222", "nats://b:4222"]);
+  assert.deepEqual(cfg.nats.servers, ["nats://a:4222", "nats://b:4222"]);
   assert.deepEqual(cfg.nats.subjects, ["telemetry.>", "alerts.*"]);
   assert.equal(cfg.nats.ackWaitMs, 30000);
   assert.equal(cfg.nats.batchMaxWaitMs, 250);
@@ -259,7 +258,8 @@ test("settings: without NATS_URL the connector reads Kafka as before", () => {
 
 test("settings that cannot work are refused at start, naming the variable", () => {
   for (const [extra, pattern] of [
-    [{ KAFKA_BROKERS: "k:9092" }, /NATS_URL or KAFKA_BROKERS, not both/],
+    [{ KAFKA_BROKERS: "k:9092" }, /both NATS_URL and KAFKA_BROKERS are set: set SOURCE=nats or SOURCE=kafka/],
+    [{ SOURCE: "pulsar" }, /SOURCE must be kafka or nats/],
     [{ STREAM_NAME: "" }, /missing required variable\(s\): STREAM_NAME/],
     [{ CONSUMER_NAME: " " }, /CONSUMER_NAME/],
     [{ STREAM_SUBJECTS: "a..b" }, /STREAM_SUBJECTS has an invalid subject/],
@@ -286,7 +286,40 @@ test("settings that cannot work are refused at start, naming the variable", () =
   ]) {
     assert.throws(() => loadConfig({ ...base, ...extra }), (err) => err instanceof ConfigError && pattern.test(err.message), JSON.stringify(extra));
   }
-  assert.throws(() => loadConfig({ KAFKA_BROKERS: "k:9092", INPUT_TOPICS: "t", HTTP_URL: "https://example.com/in", DLQ_ENABLED: "true" }), /with Kafka use DLQ_TOPIC/);
+  const kafka = { KAFKA_BROKERS: "k:9092", INPUT_TOPICS: "t", HTTP_URL: "https://example.com/in" };
+  assert.throws(() => loadConfig({ ...kafka, DLQ_ENABLED: "true" }), /with Kafka use DLQ_TOPIC/);
+  assert.equal(loadConfig({ ...kafka, DLQ_ENABLED: "false" }).source, "kafka"); // a default left in a shared settings file is not an error
+  assert.throws(() => loadConfig({ ...kafka, SOURCE: "nats" }), /SOURCE=nats needs NATS_URL/);
+});
+
+test("credentials inside NATS_URL are refused, and the message does not repeat them", () => {
+  // The client library ignores them, and every form of masking misses some spelling (u:p@h, a password with "/" or "@").
+  for (const url of ["nats://user:s3cret@a:4222", "user:s3cret@a:4222", "nats://tok3n@a:4222", "nats://a:4222,nats://u:pa/ss@b:4222"]) {
+    assert.throws(
+      () => loadConfig({ ...base, NATS_URL: url }),
+      (err) => err instanceof ConfigError && /NATS_URL cannot carry/.test(err.message) && !/s3cret|tok3n|pa\/ss/.test(err.message),
+      url,
+    );
+  }
+});
+
+test("SOURCE says which broker to read when a platform sets both", () => {
+  const both = { ...base, KAFKA_BROKERS: "k:9092", INPUT_TOPICS: "t" };
+  assert.equal(loadConfig({ ...both, SOURCE: "kafka" }).source, "kafka");
+  assert.equal(loadConfig({ ...both, SOURCE: "kafka" }).nats, null);
+  // Kafka settings that have a NATS counterpart are still refused when NATS is chosen, so nothing is silently unused.
+  assert.throws(() => loadConfig({ ...both, SOURCE: "nats" }), /INPUT_TOPICS is a Kafka setting/);
+  assert.equal(loadConfig({ ...base, KAFKA_BROKERS: "k:9092", SOURCE: "NATS" }).source, "nats");
+});
+
+test("a client certificate without MUTUAL_TLS is ignored with a warning, not silently", () => {
+  const cfg = loadConfig({ ...base, NATS_TLS_ENABLED: "true", NATS_TLS_MODE: "ONE_WAY_TLS", NATS_TLS_CERT: "CERT", NATS_TLS_KEY: "KEY" });
+  assert.match(cfg.warnings.join(), /NATS_TLS_CERT and NATS_TLS_KEY are ignored/);
+  assert.deepEqual(loadConfig(base).warnings, []);
+});
+
+test("sampleSubject: one subject a pattern matches, to look up the stream of its dead letters", () => {
+  assert.deepEqual(["orders.created", "orders.*", "orders.>", "a.*.c.>"].map(sampleSubject), ["orders.created", "orders.x", "orders.x", "a.x.c.x"]);
 });
 
 test("connection options: each NATS_AUTH_MECHANISM picks its authenticator; TLS material is passed as PEM", () => {

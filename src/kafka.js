@@ -5,7 +5,7 @@ import { permanentKafkaError } from "./startup.js";
 import { waiter } from "./wait.js";
 import { StartPositions } from "./pin.js";
 
-export async function runKafka({ cfg, log, metrics, post, stopping, totals }) {
+export async function runKafka({ cfg, log, metrics, post, stopping, totals, onStop }) {
   const kafka = new Kafka({
     clientId: cfg.kafka.clientId,
     brokers: cfg.kafka.brokers,
@@ -139,6 +139,7 @@ export async function runKafka({ cfg, log, metrics, post, stopping, totals }) {
     if (producer) await producer.disconnect().catch(() => undefined);
   }
 
+  onStop(stop); // before start-up, so a stop signal while it waits for Kafka still leaves the group cleanly
   await main();
-  return { done: new Promise(() => {}), stop };
+  return { done: new Promise(() => {}) };
 }
