@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { loadConfig, ConfigError } from "../src/config.js";
 import { buildRequests, deliver, sendChunk, chunks, DeliveryError, RejectedError } from "../src/sink.js";
-import { httpPoster } from "../src/http.js";
+import { httpPoster, retryAfterMs } from "../src/http.js";
+import { sign, verify } from "../src/sign.js";
+import { gunzipSync } from "node:zlib";
 
 const base = { KAFKA_BROKERS: "b1:9092, b2:9092", INPUT_TOPICS: "a,b", HTTP_URL: "https://example.com/ingest/secret-token?k=v" };
 const msg = (offset, value, key = "k1") => ({ offset: String(offset), timestamp: "1700000000000", key: Buffer.from(key), value: Buffer.from(value), headers: { h: Buffer.from("x") } });
@@ -198,7 +200,7 @@ test("httpPoster: real request carries body, headers and a named User-Agent; tim
   const { port } = server.address();
   try {
     const cfg = loadConfig({ ...base, HTTP_URL: `http://127.0.0.1:${port}/in`, HTTP_HEADERS: '{"Authorization":"Bearer t0k"}', HTTP_TIMEOUT_MS: "200" }, "9.9.9");
-    const status = await httpPoster(cfg.http)({ body: '{"a":1}\n', contentType: "application/x-ndjson" });
+    const { status } = await httpPoster(cfg.http)({ body: '{"a":1}\n', contentType: "application/x-ndjson" });
     assert.equal(status, 202);
     assert.equal(seen[0].method, "POST");
     assert.equal(seen[0].body, '{"a":1}\n');
@@ -208,13 +210,120 @@ test("httpPoster: real request carries body, headers and a named User-Agent; tim
 
     const before = seen.length;
     const moved = loadConfig({ ...base, HTTP_URL: `http://127.0.0.1:${port}/moved` });
-    assert.equal(await httpPoster(moved.http)({ body: "x", contentType: "text/plain" }), 302);
+    assert.equal((await httpPoster(moved.http)({ body: "x", contentType: "text/plain" })).status, 302);
     assert.deepEqual(seen.slice(before).map((r) => `${r.method} ${r.url}`), ["POST /moved"]); // redirect not followed
 
     const slow = loadConfig({ ...base, HTTP_URL: `http://127.0.0.1:${port}/slow`, HTTP_TIMEOUT_MS: "200" });
-    assert.equal(await httpPoster(slow.http)({ body: "x", contentType: "text/plain" }), 0);
+    assert.equal((await httpPoster(slow.http)({ body: "x", contentType: "text/plain" })).status, 0);
   } finally {
     server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("sign/verify: the reference verifier accepts our signature and refuses tampering, other secrets and old timestamps", () => {
+  const now = 1_800_000_000_000;
+  const h = sign("s3cret", '{"a":1}\n', now);
+  assert.match(h, /^t=1800000000,v1=[0-9a-f]{64}$/);
+  assert.equal(verify("s3cret", '{"a":1}\n', h, { now }), true);
+  assert.equal(verify("s3cret", '{"a":2}\n', h, { now }), false);
+  assert.equal(verify("other", '{"a":1}\n', h, { now }), false);
+  assert.equal(verify("s3cret", '{"a":1}\n', h, { now: now + 301_000 }), false);
+  assert.equal(verify("s3cret", '{"a":1}\n', "garbage", { now }), false);
+});
+
+test("Retry-After: seconds and HTTP dates", () => {
+  assert.equal(retryAfterMs("7"), 7000);
+  assert.equal(retryAfterMs(new Date(1_000_000 + 4000).toUTCString(), 1_000_000), 4000);
+  assert.equal(retryAfterMs("soon"), 0);
+  assert.equal(retryAfterMs(null), 0);
+});
+
+test("deliver: waits for Retry-After when it is longer than the backoff, capped by RETRY_AFTER_MAX_MS", async () => {
+  const waits = [];
+  const answers = [{ status: 429, retryAfterMs: 5000 }, { status: 503, retryAfterMs: 999999 }, { status: 200 }];
+  await deliver(async () => answers.shift(), { messages: [1] }, sink({ retries: 5, retryBackoffMs: 100, retryAfterMaxMs: 30000 }), async (ms) => waits.push(ms), "t", 0);
+  assert.deepEqual(waits, [5000, 30000]);
+});
+
+test("requests carry their source and an idempotency key; split records get their own", async () => {
+  const [r] = buildRequests([msg(7, "{}"), msg(9, "{}")], "fleet", 2, sink());
+  assert.equal(r.source, "fleet/2/7-9");
+  assert.equal(r.key, "fleet-2-7-9");
+  const keys = [];
+  await sendChunk({
+    messages: [msg(1, "{}"), msg(2, '"BAD"')], topic: "t", partition: 0, sink: sink(),
+    post: async (req) => (keys.push(req.key), req.body.includes("BAD") ? 422 : 200), sleep: noSleep, toDlq: noSleep, log: () => {},
+  });
+  assert.deepEqual(keys, ["t-0-1-2", "t-0-1-1", "t-0-2-2"]);
+});
+
+test("config: signing, idempotency and compression options", () => {
+  const c = loadConfig({ ...base, HMAC_SECRET: "k", HTTP_COMPRESS: "gzip", IDEMPOTENCY_HEADER: "X-Request-Id" });
+  assert.equal(c.http.signatureHeader, "x-signature");
+  assert.equal(c.http.idempotencyHeader, "x-request-id");
+  assert.equal(c.http.compress, "gzip");
+  assert.equal(loadConfig({ ...base, IDEMPOTENCY_HEADER: "none" }).http.idempotencyHeader, "");
+  assert.throws(() => loadConfig({ ...base, HTTP_HEADERS: '{"Idempotency-Key":"x"}' }), /connector sets it/);
+  assert.throws(() => loadConfig({ ...base, HTTP_HEADERS: '{"Content-Encoding":"br"}' }), /cannot set/);
+  assert.throws(() => loadConfig({ ...base, SIGNATURE_HEADER: "bad header" }), /SIGNATURE_HEADER/);
+  assert.throws(() => loadConfig({ ...base, HTTP_COMPRESS: "br" }), /HTTP_COMPRESS/);
+});
+
+test("httpPoster: gzip body, signature over the uncompressed body, idempotency key, Retry-After read", async () => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const parts = [];
+    req.on("data", (c) => parts.push(c));
+    req.on("end", () => {
+      seen.push({ headers: req.headers, raw: Buffer.concat(parts) });
+      res.writeHead(429, { "Retry-After": "3" });
+      res.end();
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const cfg = loadConfig({ ...base, HTTP_URL: `http://127.0.0.1:${server.address().port}/in`, HMAC_SECRET: "k3y", HTTP_COMPRESS: "gzip" });
+    const [req] = buildRequests([msg(5, '{"a":1}')], "t", 0, sink());
+    const answer = await httpPoster(cfg.http)(req);
+    assert.deepEqual([answer.status, answer.retryAfterMs], [429, 3000]);
+    const got = seen[0];
+    const body = gunzipSync(got.raw).toString();
+    assert.equal(body, '{"a":1}\n');
+    assert.equal(got.headers["content-encoding"], "gzip");
+    assert.equal(got.headers["idempotency-key"], "t-0-5-5");
+    assert.equal(got.headers["x-kafka-source"], "t/0/5-5");
+    assert.equal(verify("k3y", body, got.headers["x-signature"]), true);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("metrics: Prometheus text and health", async () => {
+  const { Metrics, serveMetrics } = await import("../src/metrics.js");
+  const m = new Metrics("1.0.0");
+  m.request(200, 30);
+  m.request(503, 2000);
+  m.records("fleet", 5, 1);
+  const server = await serveMetrics(0, m, "127.0.0.1");
+  const base_ = `http://127.0.0.1:${server.address().port}`;
+  try {
+    assert.equal((await fetch(`${base_}/healthz`)).status, 503);
+    m.up = true;
+    assert.equal((await fetch(`${base_}/healthz`)).status, 200);
+    const text = await (await fetch(`${base_}/metrics`)).text();
+    for (const line of [
+      'condense_http_sink_info{version="1.0.0"} 1',
+      "condense_http_sink_up 1",
+      'condense_http_sink_records_delivered_total{topic="fleet"} 5',
+      'condense_http_sink_records_rejected_total{topic="fleet"} 1',
+      'condense_http_sink_requests_total{status="503"} 1',
+      'condense_http_sink_request_duration_seconds_bucket{le="0.05"} 1',
+      'condense_http_sink_request_duration_seconds_bucket{le="+Inf"} 2',
+      "condense_http_sink_request_duration_seconds_count 2",
+    ]) assert.ok(text.includes(line), line);
+  } finally {
     server.close();
   }
 });

@@ -1,6 +1,6 @@
 {
   "name": "condense-http-sink-connector",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Condense connector that reads Kafka topics and sends the records to an HTTP endpoint",
   "main": "index.js",
   "type": "module",

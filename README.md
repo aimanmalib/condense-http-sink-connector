@@ -1,12 +1,40 @@
 # Condense HTTP Sink Connector
 
+[![test](https://github.com/aimanmalib/condense-http-sink-connector/actions/workflows/test.yml/badge.svg)](https://github.com/aimanmalib/condense-http-sink-connector/actions/workflows/test.yml)
+
 Reads one or more Kafka topics and sends the records to an HTTP endpoint: a webhook, a REST API or a dashboard's ingest route. Built for [Condense](https://www.condense.io) pipelines, and it runs against any Kafka cluster.
+
+```mermaid
+flowchart LR
+  K[(Kafka topics)] --> S[condense-http-sink]
+  S -- "signed, batched request" --> E[HTTP endpoint]
+  E -- "2xx: offset committed" --> S
+  E -- "400 / 422: bad record" --> D[(DLQ topic)]
+  E -- "down, 401, 5xx...: retry, nothing committed" --> S
+```
 
 - **At-least-once.** Offsets are committed only after the endpoint answers 2xx. While the endpoint is down or misconfigured, the connector keeps retrying and never skips a record.
 - **Bad records do not block a partition.** Only `400` and `422` (configurable) mean "these records are wrong". A refused batch is resent record by record, so only the bad records are dropped or copied to a dead-letter topic.
-- **A broken endpoint does not lose data.** No answer, redirects, `401`, `403`, `404`, `413`, `429` and `5xx` are treated as endpoint problems: retried with backoff, nothing committed. Redirects are not followed, because a redirected POST becomes a GET without the body.
+- **A broken endpoint does not lose data.** No answer, redirects, `401`, `403`, `404`, `413`, `429` and `5xx` are treated as endpoint problems: retried with backoff (or the endpoint's `Retry-After`), nothing committed. Redirects are not followed, because a redirected POST becomes a GET without the body.
+- **Receivers can trust and dedupe what arrives.** Optional HMAC-SHA256 signatures in the webhook style Stripe uses, and an `Idempotency-Key` on every request.
 - **Records arrive as written.** JSON values pass through unchanged, so large integers and `1.10` keep their exact text. Binary values and keys are sent as base64.
+- **Operable.** Prometheus `/metrics` and `/healthz`, a log line every 30 seconds, and it waits for Kafka and its topics instead of crashing when it starts first.
 - **Named client.** Every request carries `User-Agent: condense-http-sink/<version>`. Cloudflare's browser integrity check answers the default agent of many HTTP libraries with 403 (error 1010), which is how this connector started: a relay in a Condense pipeline could not reach a dashboard behind Cloudflare.
+
+## Try it in one command
+
+```bash
+cd examples/quickstart
+docker compose up --build
+```
+
+This starts Kafka, a producer writing telematics records for five trucks, the connector, and a receiver that checks every signature. The receiver prints lines like:
+
+```
+1 record(s), signature ok, telematics-0-35-35 | last: TRUCK_001 45 km/h | total 36
+```
+
+Metrics are on http://localhost:9464/metrics. Stop with Ctrl+C, then `docker compose down`.
 
 ## Run it
 
@@ -23,7 +51,9 @@ docker build -t condense-http-sink .
 docker run --env-file .env condense-http-sink
 ```
 
-In Condense, publish this repository (or your fork) as an **Output Connector** and set the variables below as its ENVs. Use the Password type for `KAFKA_PASSWORD` and for `HTTP_HEADERS` when it holds a token. The defaults (`KAFKA_SSL=false`, `scram-sha-512`) match the SASL_PLAINTEXT / SCRAM-SHA-512 workspace cluster used in Configure 2026.
+Each release is also published as `ghcr.io/aimanmalib/condense-http-sink-connector:<version>` (amd64 and arm64).
+
+In Condense, publish this repository (or your fork) as an **Output Connector** and set the variables below as its ENVs. Use the Password type for `KAFKA_PASSWORD`, `HMAC_SECRET` and for `HTTP_HEADERS` when it holds a token. The defaults (`KAFKA_SSL=false`, `scram-sha-512`) match the SASL_PLAINTEXT / SCRAM-SHA-512 workspace cluster used in Configure 2026.
 
 ## Configuration
 
@@ -39,30 +69,107 @@ In Condense, publish this repository (or your fork) as an **Output Connector** a
 | `KAFKA_CLIENT_ID` | `condense-http-sink` | Kafka client id. |
 | `START_FROM` | `latest` | `latest` or `earliest`: where a new consumer group starts. |
 | `HTTP_METHOD` | `POST` | `POST`, `PUT` or `PATCH`. |
-| `HTTP_HEADERS` | none | JSON object of extra headers, e.g. `{"Authorization":"Bearer ..."}`. Never logged. `Content-Type`, `Content-Length`, `User-Agent`, `Host`, `Transfer-Encoding` and `Connection` are set by the connector and refused here. |
+| `HTTP_HEADERS` | none | JSON object of extra headers, e.g. `{"Authorization":"Bearer ..."}`. Never logged. Headers the connector sets itself (table below) are refused here. |
 | `HTTP_USER_AGENT` | `condense-http-sink/<version>` | Override the agent. |
 | `HTTP_TIMEOUT_MS` | `10000` | Per request. A timeout counts as an endpoint problem and is retried. |
+| `HTTP_COMPRESS` | `none` | `gzip` compresses request bodies (`Content-Encoding: gzip`). |
+| `HMAC_SECRET` | none | Signs every request (see [Verifying signatures](#verifying-signatures)). |
+| `SIGNATURE_HEADER` | `x-signature` | Header that carries the signature. |
+| `IDEMPOTENCY_HEADER` | `idempotency-key` | Header that carries the request key. `none` turns it off. |
 | `BODY_FORMAT` | `ndjson` | `ndjson`, `json-array` or `single` (one request per record). |
 | `PAYLOAD` | `value` | `value` sends the record value. `envelope` sends `{topic, partition, offset, timestamp, key, headers, value}`. |
 | `BATCH_SIZE` | `100` | Records per request. With `single`, the number of records sent between offset commits. |
 | `RETRIES` | `5` | Attempts per request before the batch is handed back to kafkajs, which retries it and then restarts the consumer from the last committed offset. Retrying never stops while the endpoint keeps failing. |
 | `RETRY_BACKOFF_MS` | `1000` | First wait; doubles on every retry. The connector keeps its group heartbeat alive while it waits. |
+| `RETRY_AFTER_MAX_MS` | `60000` | Longest wait the connector accepts from an endpoint's `Retry-After`. |
 | `REJECT_STATUSES` | `400,422` | 4xx codes that mean the records themselves are bad. `408` and `429` are not allowed here. |
 | `ON_REJECT` | `drop` | `drop`: log, optionally copy to the DLQ, continue. `stop`: commit what was delivered and exit with code 1, so the failure shows up instead of looping. |
 | `DLQ_TOPIC` | none | Kafka topic that receives bad records with headers `x-sink-status` and `x-sink-source` (`topic/partition/offset`). |
+| `METRICS_PORT` | off | Serves `/metrics` (Prometheus) and `/healthz` on this port. |
 
 Values that are JSON are sent as written. Other text is sent as a JSON string in `ndjson` and `json-array`, and as `text/plain` in `single`. Values that are not valid UTF-8 are sent as base64 strings, and the envelope adds `value_encoding: "base64"` (or `key_encoding`). A null value (tombstone) is sent as `null`.
 
 ## What a request looks like
 
-`BODY_FORMAT=ndjson`, `PAYLOAD=value`, one record from the Condense telematics simulator (a batch has one such line per record):
+`BODY_FORMAT=ndjson`, `PAYLOAD=value`, `HMAC_SECRET=quickstart-secret`, one record from the Condense telematics simulator (a batch has one such line per record):
 
 ```http
 POST /ingest HTTP/1.1
 content-type: application/x-ndjson
-user-agent: condense-http-sink/0.1.0
+user-agent: condense-http-sink/0.2.0
+idempotency-key: telematics-0-1520-1520
+x-kafka-source: telematics/0/1520-1520
+x-signature: t=1796643125,v1=1cc5cc3f49c5beb3cdddfd48f90a9c14f0e2a3d13a80a05e5beac7a1cce02376
 
 {"vehicleId":"20101090","timestamp":1796643125,"location":{"lat":-75.0981,"lon":83.321},"speed":44.65,"rpm":1456,"fuelLevel":52.74,"engineTemp":90,"tirePressure":{"frontLeft":31.5,"frontRight":31.02,"rearLeft":34.98,"rearRight":32.91},"ignition":"on"}
+```
+
+| Header | Set when | Value |
+|---|---|---|
+| `content-type` | always | `application/x-ndjson`, `application/json` or `text/plain; charset=utf-8` |
+| `user-agent` | always | `condense-http-sink/<version>` or `HTTP_USER_AGENT` |
+| `idempotency-key` | unless `IDEMPOTENCY_HEADER=none` | `<topic>-<partition>-<first offset>-<last offset>` |
+| `x-kafka-source` | always | `<topic>/<partition>/<first offset>-<last offset>` |
+| `x-signature` | `HMAC_SECRET` is set | `t=<unix seconds>,v1=<hex HMAC-SHA256>` |
+| `content-encoding` | `HTTP_COMPRESS=gzip` | `gzip` |
+
+The idempotency key is the same on every retry of a request, which covers the usual duplicate: the endpoint processed a request but its answer timed out. After a restart a batch can start at the same offset and end at a different one, so endpoints that must never see a record twice should dedupe per record: use `BODY_FORMAT=single`, where the key is one offset, or the `envelope` payload's `topic`/`partition`/`offset`.
+
+## Verifying signatures
+
+The signature is an HMAC-SHA256 over `<t>.<body>`, where `body` is the uncompressed request body exactly as received. Reject requests whose `t` is more than a few minutes old to stop replays.
+
+Node (the same function the tests use):
+
+```js
+import { verify } from "./src/sign.js";
+verify(process.env.HMAC_SECRET, rawBody, req.headers["x-signature"]); // true or false
+```
+
+Python:
+
+```python
+import hashlib, hmac, time
+
+def verify(secret: str, body: bytes, header: str, tolerance_s: int = 300) -> bool:
+    parts = dict(p.split("=", 1) for p in header.split(",") if "=" in p)
+    try:
+        t = int(parts["t"])
+    except (KeyError, ValueError):
+        return False
+    if abs(time.time() - t) > tolerance_s:
+        return False
+    expected = hmac.new(secret.encode(), f"{t}.".encode() + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, parts.get("v1", ""))
+```
+
+## Metrics
+
+With `METRICS_PORT` set, `GET /healthz` answers 200 while the consumer is in its group and 503 otherwise, and `GET /metrics` serves:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `condense_http_sink_records_delivered_total{topic}` | counter | Records the endpoint accepted |
+| `condense_http_sink_records_rejected_total{topic}` | counter | Bad records dropped or sent to the DLQ |
+| `condense_http_sink_requests_total{status}` | counter | Requests by answer status, `0` = no answer |
+| `condense_http_sink_request_duration_seconds` | histogram | Request duration |
+| `condense_http_sink_last_delivery_timestamp_seconds` | gauge | Time of the last accepted request |
+| `condense_http_sink_up` | gauge | 1 while the consumer is in its group |
+| `condense_http_sink_info{version}` | gauge | Connector version |
+
+## Throughput
+
+`bench/throughput.mjs` writes 50,000 telematics records (237 bytes each) to a two-partition topic and times the connector delivering all of them to a local endpoint that answers at once, start-up and group join included. Measured on a shared 16-core Linux host under a load average of about 16, with the broker limited to one CPU:
+
+| `BATCH_SIZE` | Time | Records/s | Requests |
+|---|---|---|---|
+| 100 | 3.7 s | 13,362 | 504 |
+| 500 | 1.5 s | 32,873 | 108 |
+
+A real endpoint will be the limit long before the connector is. Raise `BATCH_SIZE` when the endpoint's latency, not its capacity, is the bottleneck.
+
+```bash
+KAFKA_BROKERS=127.0.0.1:9092 node bench/throughput.mjs 50000 100,500
 ```
 
 ## Tests
@@ -75,7 +182,7 @@ KAFKA_BROKERS=127.0.0.1:9092 node test/e2e.mjs   # against a real broker
 CI runs both, the second against a single-node Kafka service. The end-to-end run starts the connector four times against a local endpoint:
 
 1. The endpoint answers 503: nothing may be committed, and a stop signal (`SIGTERM`) during the retries must stop the connector within 5 seconds.
-2. The endpoint recovers: all 250 records from the outage must arrive.
+2. The endpoint recovers: all 250 records from the outage must arrive, gzipped, with valid signatures and idempotency keys, and `/metrics` and `/healthz` must report them.
 3. One record answered 422 inside an ndjson batch: the batch is resent record by record, the bad record lands in the DLQ, the other nine arrive, and nothing already delivered is sent again.
 4. `ON_REJECT=stop`: the connector must exit with code 1 on the bad record.
 
@@ -83,10 +190,10 @@ Moving the offset commit before the HTTP call makes step 2 fail with records mis
 
 ## Limits
 
-- Delivery is at-least-once, so an endpoint can see a record twice after a restart or a rebalance. Use the `envelope` payload's `topic`/`partition`/`offset` as an idempotency key if that matters.
+- Delivery is at-least-once, so an endpoint can see a record twice after a restart or a rebalance (see the idempotency key above).
 - Within one partition, records are sent in order, one partition batch at a time (the kafkajs default).
-- No request signing beyond static headers.
+- One endpoint per connector. Run one connector per endpoint, each with its own `KAFKA_GROUP_ID`.
 
 ## License
 
-Apache-2.0
+Apache-2.0. See [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

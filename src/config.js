@@ -29,7 +29,7 @@ function oneOf(env, name, allowed, fallback) {
 }
 
 // Set by the connector itself; a copy in HTTP_HEADERS would be merged into a broken value or make every request fail.
-const RESERVED_HEADERS = ["content-type", "content-length", "user-agent", "host", "transfer-encoding", "connection"];
+const RESERVED_HEADERS = ["content-type", "content-length", "content-encoding", "user-agent", "host", "transfer-encoding", "connection", "x-kafka-source"];
 
 function headers(raw) {
   if (!raw) return {};
@@ -56,6 +56,19 @@ function headers(raw) {
     throw new ConfigError("HTTP_HEADERS has an invalid header name or value");
   }
   return out;
+}
+
+// A header the connector sets itself. "none" turns it off.
+function headerName(env, name, fallback) {
+  const v = (env[name] ?? fallback).trim().toLowerCase();
+  if (v === "none" || v === "") return "";
+  try {
+    new Headers({ [v]: "x" });
+  } catch {
+    throw new ConfigError(`${name} is not a valid header name: "${env[name]}"`);
+  }
+  if (RESERVED_HEADERS.includes(v)) throw new ConfigError(`${name} cannot be "${v}"`);
+  return v;
 }
 
 function statuses(raw) {
@@ -90,7 +103,7 @@ export function loadConfig(env, version = "0.0.0") {
   const password = env.KAFKA_PASSWORD || "";
   if (Boolean(username) !== Boolean(password)) throw new ConfigError("set both KAFKA_USERNAME and KAFKA_PASSWORD, or neither");
 
-  return {
+  const cfg = {
     kafka: {
       brokers,
       clientId: env.KAFKA_CLIENT_ID || "condense-http-sink",
@@ -111,6 +124,12 @@ export function loadConfig(env, version = "0.0.0") {
       // Cloudflare and some WAFs refuse unnamed clients (403, error 1010); the sink always names itself.
       userAgent: (env.HTTP_USER_AGENT || "").trim() || `condense-http-sink/${version}`,
       timeoutMs: int(env, "HTTP_TIMEOUT_MS", 10000, 100),
+      compress: oneOf(env, "HTTP_COMPRESS", ["none", "gzip"], "none"),
+      // Webhook-style signature: `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">` (src/sign.js).
+      hmacSecret: env.HMAC_SECRET || "",
+      signatureHeader: headerName(env, "SIGNATURE_HEADER", "x-signature"),
+      // Same records -> same key, so an endpoint can drop the copies that at-least-once delivery may send.
+      idempotencyHeader: headerName(env, "IDEMPOTENCY_HEADER", "idempotency-key"),
     },
     sink: {
       bodyFormat: oneOf(env, "BODY_FORMAT", BODY_FORMATS, "ndjson"),
@@ -121,6 +140,14 @@ export function loadConfig(env, version = "0.0.0") {
       rejectStatuses: statuses(env.REJECT_STATUSES),
       onReject: oneOf(env, "ON_REJECT", ON_REJECT, "drop"),
       dlqTopic: (env.DLQ_TOPIC || "").trim(),
+      retryAfterMaxMs: int(env, "RETRY_AFTER_MAX_MS", 60000, 0),
+    },
+    metrics: {
+      port: int(env, "METRICS_PORT", 0, 0),
     },
   };
+  for (const own of [cfg.http.signatureHeader, cfg.http.idempotencyHeader]) {
+    if (own && own in cfg.http.headers) throw new ConfigError(`HTTP_HEADERS cannot set "${own}": the connector sets it`);
+  }
+  return cfg;
 }

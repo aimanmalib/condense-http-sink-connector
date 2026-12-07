@@ -1,0 +1,49 @@
+# One command demo: Kafka, a producer, the connector and a receiver that verifies signatures.
+#   docker compose up --build
+# Watch the receiver lines, then open http://localhost:9464/metrics. Stop with Ctrl+C, clean up with `docker compose down`.
+services:
+  kafka:
+    image: apache/kafka-native:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+  connector:
+    build: ../..
+    image: condense-http-sink:quickstart
+    restart: on-failure
+    environment:
+      KAFKA_BROKERS: kafka:9092
+      INPUT_TOPICS: telematics
+      START_FROM: earliest
+      HTTP_URL: http://receiver:8080/ingest
+      HMAC_SECRET: quickstart-secret
+      HTTP_COMPRESS: gzip
+      BATCH_SIZE: "20"
+      METRICS_PORT: "9464"
+    ports:
+      - "${METRICS_HOST_PORT:-9464}:9464"
+    depends_on: [kafka, receiver]
+
+  producer:
+    image: condense-http-sink:quickstart
+    pull_policy: never
+    restart: on-failure
+    command: ["node", "examples/quickstart/producer.mjs"]
+    environment:
+      KAFKA_BROKERS: kafka:9092
+    depends_on: [kafka, connector]
+
+  receiver:
+    image: condense-http-sink:quickstart
+    pull_policy: never
+    command: ["node", "examples/quickstart/receiver.mjs"]
+    environment:
+      HMAC_SECRET: quickstart-secret

@@ -69,17 +69,32 @@ export function encodeMessage(message, topic, partition, payload) {
 export function buildRequests(messages, topic, partition, sink) {
   const items = messages.map((m) => encodeMessage(m, topic, partition, sink.payload));
   if (sink.bodyFormat === "single") {
-    return items.map((item, i) => ({
-      body: item.text ?? item.json,
-      contentType: item.text === null || item.text === undefined ? "application/json" : "text/plain; charset=utf-8",
-      messages: [messages[i]],
-    }));
+    return items.map((item, i) =>
+      withSource(
+        {
+          body: item.text ?? item.json,
+          contentType: item.text === null || item.text === undefined ? "application/json" : "text/plain; charset=utf-8",
+          messages: [messages[i]],
+        },
+        topic,
+        partition,
+      ),
+    );
   }
   if (sink.bodyFormat === "json-array") {
-    return [{ body: `[${items.map((i) => i.json).join(",")}]`, contentType: "application/json", messages }];
+    return [withSource({ body: `[${items.map((i) => i.json).join(",")}]`, contentType: "application/json", messages }, topic, partition)];
   }
   // ndjson: one JSON value per line. Strings are JSON-quoted so a value with a newline cannot split into two records.
-  return [{ body: items.map((i) => i.json).join("\n") + "\n", contentType: "application/x-ndjson", messages }];
+  return [withSource({ body: items.map((i) => i.json).join("\n") + "\n", contentType: "application/x-ndjson", messages }, topic, partition)];
+}
+
+// `source` (topic/partition/first-last offset) and the idempotency `key` derived from it: equal keys = the same records.
+function withSource(request, topic, partition) {
+  const first = request.messages[0].offset;
+  const last = request.messages[request.messages.length - 1].offset;
+  request.source = `${topic}/${partition}/${first}-${last}`;
+  request.key = `${topic}-${partition}-${first}-${last}`;
+  return request;
 }
 
 // Posts one request. 2xx = done. A status in `rejectStatuses` (default 400, 422) = RejectedError: this request's records
@@ -89,13 +104,17 @@ export function buildRequests(messages, topic, partition, sink) {
 export async function deliver(post, request, sink, sleep, topic, partition, beat = async () => {}) {
   let last = 0;
   for (let attempt = 1; attempt <= sink.retries; attempt++) {
-    last = await post(request);
+    const answer = await post(request);
+    const { status, retryAfterMs = 0 } = typeof answer === "number" ? { status: answer } : answer;
+    last = status;
     await beat();
     if (last >= 200 && last < 300) return last;
     if (sink.rejectStatuses.includes(last)) {
       throw new RejectedError(`${topic}[${partition}] request with ${request.messages.length} record(s) refused with HTTP ${last}`, last);
     }
-    if (attempt < sink.retries) await sleep(sink.retryBackoffMs * 2 ** (attempt - 1));
+    // Backoff, or the endpoint's Retry-After when it asks for longer (capped by RETRY_AFTER_MAX_MS).
+    const backoff = sink.retryBackoffMs * 2 ** (attempt - 1);
+    if (attempt < sink.retries) await sleep(Math.max(backoff, Math.min(retryAfterMs, sink.retryAfterMaxMs ?? 60000)));
   }
   throw new DeliveryError(`${topic}[${partition}] endpoint still failing after ${sink.retries} tries (last status ${last || "no answer"})`);
 }

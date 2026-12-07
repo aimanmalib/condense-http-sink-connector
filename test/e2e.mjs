@@ -2,7 +2,8 @@
 //   KAFKA_BROKERS=127.0.0.1:9092 node test/e2e.mjs
 // Runs the connector as a child process three times against a local HTTP endpoint:
 //   A. endpoint answers 503: nothing may be committed;
-//   B. endpoint healthy: every record from A arrives (at-least-once), with the sink's own User-Agent;
+//   B. endpoint healthy: every record from A arrives (at-least-once), gzipped and signed, with an idempotency key and the
+//      sink's own User-Agent, and /metrics + /healthz report it;
 //   C. one poison record answered 422 inside an ndjson batch: the batch is resent record by record, the poison lands in the
 //      DLQ, the other nine arrive, nothing from B is resent;
 //   D. ON_REJECT=stop: the connector exits with code 1 on the next poison record instead of retrying forever.
@@ -11,7 +12,12 @@ import { spawn } from "node:child_process";
 import http from "node:http";
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
+import { readFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 import { Kafka, logLevel } from "kafkajs";
+import { verify } from "../src/sign.js";
+
+const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 const brokers = process.env.KAFKA_BROKERS || "127.0.0.1:9092";
 const run = Date.now();
@@ -22,11 +28,13 @@ const kafka = new Kafka({ clientId: "e2e", brokers: brokers.split(","), logLevel
 let mode = "down";
 const requests = [];
 const server = http.createServer((req, res) => {
-  let body = "";
-  req.on("data", (c) => (body += c));
+  const body = [];
+  req.on("data", (c) => body.push(c));
   req.on("end", () => {
-    requests.push({ mode, ua: req.headers["user-agent"], ct: req.headers["content-type"], body });
-    res.statusCode = mode === "down" ? 503 : body.includes("POISON") ? 422 : 200;
+    const raw = Buffer.concat(body);
+    const text = req.headers["content-encoding"] === "gzip" ? gunzipSync(raw).toString() : raw.toString();
+    requests.push({ mode, ua: req.headers["user-agent"], ct: req.headers["content-type"], body: text, sig: req.headers["x-signature"], key: req.headers["idempotency-key"] });
+    res.statusCode = mode === "down" ? 503 : text.includes("POISON") ? 422 : 200;
     res.end();
   });
 });
@@ -73,14 +81,22 @@ console.log(`A ok: ${requests.length} requests, all answered 503; stopped ${stop
 
 // B
 mode = "up";
-c = connector({});
+const metricsPort = 39000 + (run % 1000);
+c = connector({ HMAC_SECRET: "e2e-secret", HTTP_COMPRESS: "gzip", METRICS_PORT: String(metricsPort) });
 for (let i = 0; i < 40 && new Set(seqs("up")).size < 250; i++) await sleep(250);
+const health = (await fetch(`http://127.0.0.1:${metricsPort}/healthz`)).status;
+const prom = await (await fetch(`http://127.0.0.1:${metricsPort}/metrics`)).text();
 const { out: logB } = await c.stop();
 const got = new Set(seqs("up"));
 assert.equal(got.size, 250, `B: ${got.size}/250 records arrived\n${logA}\n${logB}`);
 const upReqs = requests.filter((r) => r.mode === "up");
-assert.ok(upReqs.every((r) => r.ua === "condense-http-sink/0.1.0" && r.ct === "application/x-ndjson"));
-console.log(`B ok: 250/250 records in ${upReqs.length} requests (${seqs("up").length - 250} duplicates), UA ${upReqs[0].ua}`);
+assert.ok(upReqs.every((r) => r.ua === `condense-http-sink/${version}` && r.ct === "application/x-ndjson"));
+assert.ok(upReqs.every((r) => verify("e2e-secret", r.body, r.sig)), "B: a signature did not verify");
+assert.ok(upReqs.every((r) => new RegExp(`^${topic.replace(/\./g, "\\.")}-[01]-[0-9]+-[0-9]+$`).test(r.key)), "B: idempotency key missing");
+assert.equal(health, 200);
+const deliveredMetric = [...prom.matchAll(/records_delivered_total\{topic="[^"]+"\} (\d+)/g)].reduce((a, m) => a + Number(m[1]), 0);
+assert.equal(deliveredMetric, 250, prom);
+console.log(`B ok: 250/250 records in ${upReqs.length} gzipped, signed requests (${seqs("up").length - 250} duplicates); /healthz 200, /metrics delivered ${deliveredMetric}`);
 
 // C
 mode = "poison";

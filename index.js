@@ -6,6 +6,7 @@ import { Kafka, logLevel } from "kafkajs";
 import { loadConfig, ConfigError } from "./src/config.js";
 import { httpPoster } from "./src/http.js";
 import { chunks, sendChunk, RejectedError, StoppingError } from "./src/sink.js";
+import { Metrics, serveMetrics } from "./src/metrics.js";
 
 const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
@@ -34,7 +35,13 @@ const kafka = new Kafka({
 const consumer = kafka.consumer({ groupId: cfg.kafka.groupId });
 const producer = cfg.sink.dlqTopic ? kafka.producer() : null;
 const stopping = new AbortController(); // aborts in-flight requests and retry waits on shutdown
-const post = httpPoster(cfg.http, globalThis.fetch, stopping.signal);
+const metrics = new Metrics(version);
+const httpPost = httpPoster(cfg.http, globalThis.fetch, stopping.signal);
+async function post(request) {
+  const answer = await httpPost(request);
+  metrics.request(answer.status, answer.ms);
+  return answer;
+}
 const totals = { delivered: 0, rejected: 0 };
 
 async function toDlq(messages, status, topic, partition) {
@@ -67,9 +74,35 @@ function waiter(heartbeat) {
   };
 }
 
+// Retries a start-up step while Kafka or the topic is not there yet (common when the connector starts first).
+// Wrong credentials are not retried: that needs a person.
+async function untilReady(what, fn) {
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (stopping.signal.aborted || /SASLAuthentication|TopicAuthorization|GroupAuthorization/.test(err.name || "")) throw err;
+      log(`waiting for ${what}: ${err.message}; retrying in 5 s`);
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+  }
+}
+
 async function main() {
-  if (producer) await producer.connect();
-  await consumer.connect();
+  if (cfg.metrics.port) {
+    await serveMetrics(cfg.metrics.port, metrics);
+    log(`metrics on :${cfg.metrics.port}/metrics, health on :${cfg.metrics.port}/healthz`);
+  }
+  if (producer) await untilReady("Kafka (DLQ producer)", () => producer.connect());
+  await untilReady("Kafka", () => consumer.connect());
+  const admin = kafka.admin();
+  await untilReady("Kafka (admin)", () => admin.connect());
+  await untilReady(`topic(s) ${cfg.kafka.topics.join(", ")}`, async () => {
+    const existing = new Set(await admin.listTopics());
+    const missing = cfg.kafka.topics.filter((t) => !existing.has(t));
+    if (missing.length) throw new Error(`${missing.join(", ")} not found`);
+  });
+  await admin.disconnect();
   for (const topic of cfg.kafka.topics) await consumer.subscribe({ topic, fromBeginning: cfg.kafka.fromBeginning });
   log(`sending ${cfg.kafka.topics.join(", ")} to ${cfg.http.method} ${cfg.http.safeUrl} as ${cfg.sink.bodyFormat}, batch ${cfg.sink.batchSize}`);
 
@@ -106,6 +139,7 @@ async function main() {
         }
         totals.delivered += r.delivered;
         totals.rejected += r.rejected;
+        metrics.records(batch.topic, r.delivered, r.rejected);
         resolveOffset(chunk[chunk.length - 1].offset);
         await heartbeat();
       }
@@ -124,7 +158,10 @@ async function shutdown(signal) {
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 
+consumer.on(consumer.events.GROUP_JOIN, () => (metrics.up = true));
+for (const e of [consumer.events.DISCONNECT, consumer.events.STOP]) consumer.on(e, () => (metrics.up = false));
 consumer.on(consumer.events.CRASH, ({ payload }) => {
+  metrics.up = false;
   log(`consumer error: ${payload.error.message}${payload.restart ? "; restarting from the last committed offset" : ""}`);
   if (!payload.restart) process.exit(1);
 });
