@@ -1,6 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
+
+The connector now reads from NATS JetStream as well as Kafka. Condense 3.0 embeds a NATS JetStream broker and its
+Library connectors are written for it; a connector that only read Kafka did not fit such a pipeline.
+
+- **`NATS_URL` selects NATS JetStream**, with the setting names of the Condense NATS connectors (`STREAM_NAME`,
+  `STREAM_SUBJECTS`, `CONSUMER_NAME`, `NATS_AUTH_MECHANISM` and its credentials, `NATS_TLS_*`, `ACK_WAIT`,
+  `MAX_ACK_PENDING`, `BATCH_MAX_WAIT`, `NATS_DELIVER_POLICY`, `DLQ_ENABLED`). One durable pull consumer; a message is
+  acknowledged only after the endpoint answered 2xx, terminated after a 400/422 (after its dead letter is stored on
+  `<subject>.dlq` when `DLQ_ENABLED=true`), and kept otherwise.
+- **Stream order is kept across restarts.** At start the connector waits for the messages a previous run left
+  unacknowledged and sends them before newer ones. Measured on nats-server 2.15: messages handed back with an
+  immediate nak return as 2, 3, ..., n, 1, and messages never handed out can overtake those waiting for `ACK_WAIT`;
+  both are covered by end-to-end steps 2 and 7.
+- While a message waits for a failing endpoint the server is told it is in progress, so an outage longer than
+  `ACK_WAIT` causes no redeliveries (end-to-end step 3).
+- Requests from NATS carry `x-nats-source: <stream>/<first>-<last sequence>` and an idempotency key derived from it;
+  `PAYLOAD=envelope` sends `{stream, subject, sequence, timestamp, headers, value}`.
+- New end-to-end suite `test/e2e-nats.mjs` (eight steps against a real NATS server) in CI; four mutations of the NATS
+  path each fail the step that guards them.
+- Kafka: nothing changes in behaviour. `KAFKA_BOOTSTRAP_SERVERS` and `BATCH_MAX_MESSAGES` are accepted as other names
+  for `KAFKA_BROKERS` and `BATCH_SIZE`. The Kafka code moved from `index.js` to `src/kafka.js` unchanged; the Kafka
+  unit tests and end-to-end steps pass as before.
+- Not supported on NATS: `NATS_TLS_INSECURE_SKIP_VERIFY` (refused at start). Not done yet: a run inside a Condense
+  workspace on the Embedded NATS JetStream Broker.
 
 - README: this is a community project, not maintained by Zeliot; a contact link instead of booking a call.
 - SECURITY: lists every secret the connector never logs (OAuth client secret and access tokens included).

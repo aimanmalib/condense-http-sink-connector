@@ -1,7 +1,7 @@
 {
   "name": "condense-http-sink-connector",
-  "version": "0.5.1",
-  "description": "Condense connector that sends Kafka records to any HTTP endpoint without losing them when it goes down, with signed requests, idempotency keys, OAuth 2.0 and Prometheus metrics",
+  "version": "0.6.0",
+  "description": "Condense connector that sends Kafka or NATS JetStream records to any HTTP endpoint without losing them when it goes down, with signed requests, idempotency keys, OAuth 2.0 and Prometheus metrics",
   "main": "index.js",
   "type": "module",
   "scripts": {
@@ -19,6 +19,8 @@
   "keywords": [
     "condense",
     "kafka",
+    "nats",
+    "jetstream",
     "http",
     "webhook",
     "connector",

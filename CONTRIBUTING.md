@@ -14,6 +14,10 @@ docker run -d --rm --name kafka -p 9092:9092 \
   -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
   -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 apache/kafka-native:3.9.1
 KAFKA_BROKERS=127.0.0.1:9092 node test/e2e.mjs   # end to end
+
+# the NATS path: a NATS server with JetStream and one user
+docker run -d --rm --name nats-e2e -p 4222:4222 nats:2 -js --user e2e --pass e2e-pass
+NATS_URL=nats://127.0.0.1:4222 node test/e2e-nats.mjs
 ```
 
 A change to delivery behaviour needs a test that fails without it. Every value an operator may want to change belongs in
