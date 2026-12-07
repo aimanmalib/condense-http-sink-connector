@@ -9,7 +9,7 @@
 <a href="#quick-start">Quick start</a> · <a href="#configuration">Configuration</a> · <a href="#limits">Limits</a> · <a href="#bahasa-melayu">Bahasa Melayu</a><br>
 Built in Malaysia by <a href="https://aimanmalib.com">Aiman Malib</a> · <a href="https://sasateguh.com">Sasa Teguh</a></p>
 
-A Kafka consumer for [Condense](https://www.condense.io) pipelines, and any other Kafka cluster, that sends records to a webhook, a REST API or a dashboard's ingest route. In the drill below the endpoint answered 503 for 20 seconds while 100 records a second kept arriving: all 5,990 records written were accepted, the backlog cleared 4.0 seconds after the endpoint came back, and none was skipped. It signs requests, adds idempotency keys, speaks OAuth 2.0, and exposes Prometheus metrics. Each number on this page comes from a test or a measurement in this repository.
+A Kafka consumer for [Condense](https://www.condense.io) pipelines, and any other Kafka cluster, that sends records to a webhook, a REST API or a dashboard's ingest route. In the drill below the endpoint answered 503 for 20 seconds while 100 records a second kept arriving: all 5,990 records written were accepted, the backlog cleared 4.0 seconds after the endpoint came back, and none was skipped. It signs requests, adds idempotency keys, speaks OAuth 2.0, and exposes Prometheus metrics. Each number on this page comes from a test or a measurement in this repository. This is a community project: Zeliot, which makes Condense, does not maintain it.
 
 <p align="center"><img src="docs/images/outage-recovery.png" width="720" alt="Chart: records written to Kafka and records accepted by the endpoint over 60 seconds. During a 20-second 503 outage the accepted line stays flat, then jumps back to the written line 4.0 seconds after recovery; 5,990 written, 5,990 accepted."></p>
 
@@ -242,4 +242,4 @@ Made by [Aiman Malib](https://aimanmalib.com) at [Sasa Teguh](https://sasateguh.
 
 I built this project. I run [Sasa Teguh](https://sasateguh.com), a studio in Malaysia that builds websites found on Google and in AI answers, and sets up systems like this one for businesses.
 
-[Book a call](https://sasateguh.com/book) · hello@sasateguh.com · [More from Sasa Teguh](https://github.com/sasateguh)
+[Contact](https://sasateguh.com/contact) · hello@sasateguh.com · [More from Sasa Teguh](https://github.com/sasateguh)
