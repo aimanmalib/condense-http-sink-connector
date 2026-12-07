@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- README: this is a community project, not maintained by Zeliot; a contact link instead of booking a call.
+- SECURITY: lists every secret the connector never logs (OAuth client secret and access tokens included).
+
 ## 0.5.1
 
 Fixes from a fourth independent review, done before the connector was announced. No change to the signature scheme.
