@@ -170,6 +170,23 @@ test("a redelivered message OLDER than a finished one is still sent: only exact 
   assert.deepEqual((await inbox.take(10)).map((m) => m.seq), [7]);
 });
 
+test("Inbox.hold keeps messages back until release, then hands them over in stream order", async () => {
+  const inbox = new Inbox(10);
+  inbox.hold();
+  for (const seq of [12, 3, 11, 2, 1]) assert.equal(await inbox.push(toMessage(jsMsg(seq, "x"))), "held");
+  assert.equal(inbox.inHand().length, 5, "held messages are in hand: kept alive, handed back on shutdown");
+  let taken = null;
+  const taking = inbox.take(10).then((t) => (taken = t));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(taken, null, "nothing is handed over while holding");
+  assert.equal(await inbox.push(toMessage(jsMsg(3, "x", { deliveryCount: 2 }))), "in-hand");
+  assert.equal(inbox.release(), 5);
+  await taking;
+  assert.deepEqual(taken.map((m) => m.seq), [1, 2, 3, 11, 12]);
+  assert.equal(await inbox.push(toMessage(jsMsg(13, "x"))), "queued"); // back to normal
+  assert.equal(inbox.release(), 0);
+});
+
 test("Inbox forgets the oldest finished sequences beyond its limit", async () => {
   const inbox = new Inbox(10, 3);
   for (let seq = 1; seq <= 5; seq++) {

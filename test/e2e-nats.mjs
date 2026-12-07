@@ -12,7 +12,8 @@
 //   E. ON_REJECT=stop: exit code 1 on a poison message after three good ones; started again, the three are not resent;
 //   F. NATS_DELIVER_POLICY=new and a new consumer: older messages are not sent, and messages that arrive while the
 //      endpoint answers 401 still arrive after a restart;
-//   G. the connector is killed (SIGKILL) with messages in hand: after ACK_WAIT the next start gets them again;
+//   G. the connector is killed (SIGKILL) with messages in hand: the next start waits for the server to hand them
+//      back and sends them before newer messages;
 //   H. a wrong password stops the connector at once with a message that names the settings to fix.
 import { spawn } from "node:child_process";
 import http from "node:http";
@@ -222,12 +223,14 @@ await publish("g.v1", records(5000, 30));
 c = connector(envG);
 await until("G: a request in flight", () => requests.some((r) => r.mode === "slow"));
 await c.kill();
+await publish("g.v1", records(5030, 10)); // newer messages, never handed to the killed run
 mode = "upG";
 c = connector(envG);
-await until("G: 30 records", () => new Set(seqs("upG")).size >= 30, 40000);
+await until("G: 40 records", () => seqs("upG").length >= 40, 40000);
+await sleep(500);
 await c.stop();
-assert.deepEqual([...new Set(seqs("upG"))].sort((a, b) => a - b), Array.from({ length: 30 }, (_, i) => 5000 + i), "G: a record in hand when the connector was killed never arrived");
-console.log(`G ok: 30/30 records arrive after a SIGKILL with messages in hand (${seqs("upG").length - 30} duplicate(s), at-least-once)`);
+assert.deepEqual(seqs("upG"), Array.from({ length: 40 }, (_, i) => 5000 + i), "G: not every record once, the killed run's 30 before the 10 newer ones");
+console.log("G ok: after a SIGKILL with 30 messages in hand, the restart sends those 30 first, then 10 newer ones: 40/40 in stream order");
 
 // H
 c = connector({ STREAM_SUBJECTS: `${root}.ab.>`, CONSUMER_NAME: "h", NATS_PASSWORD: "wrong" });

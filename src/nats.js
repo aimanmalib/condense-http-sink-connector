@@ -6,6 +6,7 @@ import { sendChunk, chunks, recordBytes, DeliveryError, RejectedError, StoppingE
 import { waiter } from "./wait.js";
 
 export const DLQ_SUFFIX = ".dlq";
+const HAND_BACK_MS = 100;
 
 // Does a stream subject (may hold wildcards) capture everything `wanted` (may hold wildcards too) can match?
 export function covers(streamSubject, wanted) {
@@ -96,9 +97,27 @@ export class Inbox {
   #room = [];
   #closed = false;
 
+  #held = null; // messages kept back until release(), see hold()
+
   constructor(cap, remember = 100000) {
     this.cap = cap;
     this.remember = remember;
+  }
+
+  // From now until release(), pushed messages are kept in hand but not handed over. Used at start while messages a
+  // previous run left unacknowledged are on their way back: JetStream gives no order between those and newer ones.
+  hold() {
+    this.#held = [];
+  }
+
+  // Hands over everything held, in stream order.
+  release() {
+    if (!this.#held) return 0;
+    const held = this.#held.sort((a, b) => a.seq - b.seq);
+    this.#held = null;
+    this.#queue.push(...held);
+    this.#waiters.splice(0).forEach((wake) => wake());
+    return held.length;
   }
 
   async push(message) {
@@ -110,6 +129,11 @@ export class Inbox {
     if (known) {
       known.js = message.js;
       return "in-hand";
+    }
+    if (this.#held) {
+      this.#inHand.set(message.seq, message);
+      this.#held.push(message);
+      return "held";
     }
     while (this.#queue.length >= this.cap && !this.#closed) await new Promise((resolve) => this.#room.push(resolve));
     if (this.#closed) return "closed";
@@ -245,6 +269,9 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
     log(`using durable consumer ${nats.consumer} on ${nats.stream}; it continues where it stopped (${existing.num_pending} waiting, ${existing.num_ack_pending} unacknowledged)`);
   }
   const consumer = await js.consumers.get(nats.stream, nats.consumer);
+  // Messages a previous run was handed and did not acknowledge come back when their ACK_WAIT runs out (a moment after a
+  // clean stop, which hands them back). Until they are all here, newer messages wait, so the order is kept.
+  const owed = existing ? { count: existing.num_ack_pending, upTo: existing.delivered.stream_seq } : { count: 0, upTo: 0 };
 
   // The reader takes every message the server hands over at once, so each one is known here: kept alive while it waits
   // and handed back on shutdown. What bounds the memory is the consumer's MAX_ACK_PENDING: the server stops delivering
@@ -276,6 +303,18 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
   })().catch(() => undefined);
 
   // Reader: moves messages from the server into the inbox.
+  let release = null;
+  if (owed.count > 0) {
+    inbox.hold();
+    log(`${owed.count} message(s) of a previous run are unacknowledged; waiting for the server to hand them back (at most ACK_WAIT) so they are sent first`);
+    const timer = setTimeout(() => release("ACK_WAIT passed"), nats.ackWaitMs + 5000);
+    release = (why) => {
+      clearTimeout(timer);
+      release = null;
+      const n = inbox.release();
+      log(`${why}: sending ${n} message(s) in stream order`);
+    };
+  }
   const reader = (async () => {
     for await (const m of messages) {
       // A dead letter this connector wrote itself comes back when the consumer's subjects capture it (orders.> also
@@ -285,7 +324,9 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
         if (skipped++ === 0) log(`subjects ending in ${DLQ_SUFFIX} are dead letters and are not sent to the endpoint`);
         continue;
       }
-      if ((await inbox.push(toMessage(m))) === "closed") return;
+      const pushed = await inbox.push(toMessage(m));
+      if (pushed === "closed") return;
+      if (release && pushed === "held" && m.seq <= owed.upTo && --owed.count <= 0) release("all of them are back");
     }
     if (!stopping.signal.aborted) throw new Error(`consumer ${nats.consumer} stopped delivering (deleted, or the stream is gone)`);
   })();
@@ -356,7 +397,9 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
     await messages.close().catch(() => undefined);
     await nc.flush().catch(() => undefined);
     // Then hand back what was not delivered, oldest first, instead of making the next start wait for ACK_WAIT.
-    for (const m of inbox.inHand().sort((a, b) => a.seq - b.seq)) m.js.nak();
+    // With a delay the server queues them by sequence; handed back at once they come back in another order (measured
+    // on nats-server 2.15: 2, 3, ..., n, 1).
+    for (const m of inbox.inHand().sort((a, b) => a.seq - b.seq)) m.js.nak(HAND_BACK_MS);
     await nc.drain().catch(() => undefined);
   }
 
