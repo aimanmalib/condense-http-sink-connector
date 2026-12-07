@@ -50,9 +50,10 @@ const server = http.createServer((req, res) => {
   req.on("end", async () => {
     const raw = Buffer.concat(body);
     const text = req.headers["content-encoding"] === "gzip" ? gunzipSync(raw).toString() : raw.toString();
-    requests.push({ mode, ua: req.headers["user-agent"], ct: req.headers["content-type"], body: text, raw, sig: req.headers["x-signature"], key: req.headers["idempotency-key"], source: req.headers["x-nats-source"] });
+    const status = mode === "down" ? 503 : mode.startsWith("deny") ? 401 : text.includes("POISON") ? 422 : 200;
+    requests.push({ mode, status, ua: req.headers["user-agent"], ct: req.headers["content-type"], body: text, raw, sig: req.headers["x-signature"], key: req.headers["idempotency-key"], source: req.headers["x-nats-source"] });
     if (mode === "slow") await sleep(60000);
-    res.statusCode = mode === "down" ? 503 : mode.startsWith("deny") ? 401 : text.includes("POISON") ? 422 : 200;
+    res.statusCode = status;
     res.end();
   });
 });
@@ -92,7 +93,8 @@ function connector(extra) {
     },
   };
 }
-const lines = (mode_) => requests.filter((r) => r.mode === mode_ && r.body).flatMap((r) => r.body.trim().split("\n").filter(Boolean));
+// Lines of the requests sent in a mode: by default only of those the endpoint accepted.
+const lines = (mode_, accepted = true) => requests.filter((r) => r.mode === mode_ && r.body && (!accepted || r.status === 200)).flatMap((r) => r.body.trim().split("\n").filter(Boolean));
 const seqs = (mode_) => lines(mode_).filter((l) => l.startsWith("{")).map((l) => JSON.parse(l).seq);
 const ascending = (list) => list.every((v, i) => i === 0 || v > list[i - 1]);
 async function until(what, fn, ms = 30000) {
@@ -128,7 +130,7 @@ await sleep(500);
 const health = (await fetch(`http://127.0.0.1:${metricsPort}/healthz`)).status;
 const prom = await (await fetch(`http://127.0.0.1:${metricsPort}/metrics`)).text();
 await c.stop();
-const upReqs = requests.filter((r) => r.mode === "up");
+const upReqs = requests.filter((r) => r.mode === "up" && r.status === 200);
 assert.deepEqual(seqs("up"), Array.from({ length: 250 }, (_, i) => i), "B: not exactly the 250 records, once each, in stream order");
 assert.ok(upReqs.every((r) => r.ua === `condense-http-sink/${version}`), "B: User-Agent is not the sink's own");
 assert.ok(upReqs.every((r) => r.ct === "application/x-ndjson"));
@@ -180,7 +182,7 @@ assert.equal(dead.header.get("Dlq-Original-Stream"), stream);
 assert.equal(dead.header.get("Dlq-Original-Consumer"), "d");
 assert.match(dead.header.get("Dlq-Original-Stream-Sequence"), /^\d+$/);
 assert.equal(dead.header.get("Dlq-Failure-Reason"), "endpoint refused the record with HTTP 422");
-const poisonTries = lines("upD").filter((l) => l === "POISON").length;
+const poisonTries = lines("upD", false).filter((l) => l === "POISON").length;
 assert.equal(poisonTries, 2, `D: the poison record went to the endpoint ${poisonTries} times (expected: once in its batch, once alone)`);
 info = await consumerInfo("d");
 assert.deepEqual([info.num_pending, info.num_ack_pending], [0, 0], "D: the consumer still owes messages");
