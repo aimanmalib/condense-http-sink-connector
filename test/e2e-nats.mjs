@@ -182,7 +182,7 @@ assert.equal(dead.header.get("Dlq-Original-Stream"), stream);
 assert.equal(dead.header.get("Dlq-Original-Consumer"), "d");
 assert.match(dead.header.get("Dlq-Original-Stream-Sequence"), /^\d+$/);
 assert.equal(dead.header.get("Dlq-Failure-Reason"), "endpoint refused the record with HTTP 422");
-const poisonTries = lines("upD", false).filter((l) => l === "POISON").length;
+const poisonTries = lines("upD", false).filter((l) => l.includes("POISON")).length;
 assert.equal(poisonTries, 2, `D: the poison record went to the endpoint ${poisonTries} times (expected: once in its batch, once alone)`);
 info = await consumerInfo("d");
 assert.deepEqual([info.num_pending, info.num_ack_pending], [0, 0], "D: the consumer still owes messages");
