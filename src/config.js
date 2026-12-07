@@ -1,0 +1,100 @@
+// Reads and validates the connector settings from environment variables.
+// Every value that an operator may want to change lives here, so index.js and sink.js never read process.env.
+
+const BODY_FORMATS = ["ndjson", "json-array", "single"];
+const PAYLOADS = ["value", "envelope"];
+const ON_REJECT = ["drop", "stop"];
+
+export class ConfigError extends Error {}
+
+function list(raw) {
+  return (raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function int(env, name, fallback, min) {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min) throw new ConfigError(`${name} must be an integer >= ${min}, got "${raw}"`);
+  return n;
+}
+
+function oneOf(env, name, allowed, fallback) {
+  const v = (env[name] || fallback).trim().toLowerCase();
+  if (!allowed.includes(v)) throw new ConfigError(`${name} must be one of ${allowed.join(", ")}, got "${env[name]}"`);
+  return v;
+}
+
+function headers(raw) {
+  if (!raw) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConfigError('HTTP_HEADERS must be a JSON object, e.g. {"Authorization":"Bearer ..."}');
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ConfigError("HTTP_HEADERS must be a JSON object");
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v !== "string") throw new ConfigError(`HTTP_HEADERS value for "${k}" must be a string`);
+  }
+  return parsed;
+}
+
+export function loadConfig(env, version = "0.0.0") {
+  const brokers = list(env.KAFKA_BROKERS);
+  const topics = list(env.INPUT_TOPICS || env.INPUT_TOPIC || env.KAFKA_TOPIC);
+  const url = (env.HTTP_URL || "").trim();
+  const missing = [];
+  if (!brokers.length) missing.push("KAFKA_BROKERS");
+  if (!topics.length) missing.push("INPUT_TOPICS");
+  if (!url) missing.push("HTTP_URL");
+  if (missing.length) throw new ConfigError(`missing required variable(s): ${missing.join(", ")}`);
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    throw new ConfigError("HTTP_URL is not a valid URL");
+  }
+  if (!["http:", "https:"].includes(parsedUrl.protocol)) throw new ConfigError("HTTP_URL must start with http:// or https://");
+
+  const username = env.KAFKA_USERNAME || "";
+  const password = env.KAFKA_PASSWORD || "";
+  if (Boolean(username) !== Boolean(password)) throw new ConfigError("set both KAFKA_USERNAME and KAFKA_PASSWORD, or neither");
+
+  return {
+    kafka: {
+      brokers,
+      clientId: env.KAFKA_CLIENT_ID || "condense-http-sink",
+      groupId: env.KAFKA_GROUP_ID || "condense-http-sink",
+      username,
+      password,
+      saslMechanism: oneOf(env, "KAFKA_SASL_MECHANISM", ["scram-sha-512", "scram-sha-256", "plain"], "scram-sha-512"),
+      ssl: (env.KAFKA_SSL || "false").toLowerCase() === "true",
+      topics,
+      fromBeginning: (env.START_FROM || "latest").toLowerCase() === "earliest",
+    },
+    http: {
+      url,
+      // Logs show the origin only: a path or query string can carry a token.
+      safeUrl: parsedUrl.origin,
+      method: oneOf(env, "HTTP_METHOD", ["post", "put", "patch"], "post").toUpperCase(),
+      headers: headers(env.HTTP_HEADERS),
+      // Cloudflare and some WAFs refuse unnamed clients (403, error 1010); the sink always names itself.
+      userAgent: (env.HTTP_USER_AGENT || "").trim() || `condense-http-sink/${version}`,
+      timeoutMs: int(env, "HTTP_TIMEOUT_MS", 10000, 100),
+    },
+    sink: {
+      bodyFormat: oneOf(env, "BODY_FORMAT", BODY_FORMATS, "ndjson"),
+      payload: oneOf(env, "PAYLOAD", PAYLOADS, "value"),
+      batchSize: int(env, "BATCH_SIZE", 100, 1),
+      retries: int(env, "RETRIES", 5, 1),
+      retryBackoffMs: int(env, "RETRY_BACKOFF_MS", 1000, 0),
+      onReject: oneOf(env, "ON_REJECT", ON_REJECT, "drop"),
+      dlqTopic: (env.DLQ_TOPIC || "").trim(),
+    },
+  };
+}
