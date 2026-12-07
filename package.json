@@ -8,6 +8,23 @@
     "start": "node index.js",
     "test": "node --test test/*.test.js"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aimanmalib/condense-http-sink-connector.git"
+  },
+  "homepage": "https://github.com/aimanmalib/condense-http-sink-connector#readme",
+  "bugs": {
+    "url": "https://github.com/aimanmalib/condense-http-sink-connector/issues"
+  },
+  "keywords": [
+    "condense",
+    "kafka",
+    "http",
+    "webhook",
+    "connector",
+    "sink"
+  ],
+  "author": "Muhammad Aiman",
   "license": "Apache-2.0",
   "dependencies": {
     "dotenv": "^16.6.1",

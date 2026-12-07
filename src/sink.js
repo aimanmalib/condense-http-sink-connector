@@ -8,13 +8,17 @@ export class RejectedError extends Error {
   }
 }
 
-function parseValue(buf) {
-  if (buf === null || buf === undefined) return null;
+// A record value as JSON text. Valid JSON is passed through as written, so numbers beyond 2^53 or "1.10" reach the
+// endpoint unchanged; only line breaks (always whitespace in valid JSON) become spaces so one record stays on one line.
+// Anything else (plain text, bytes) becomes a JSON string. A null value (tombstone) is `null`.
+function valueJson(buf) {
+  if (buf === null || buf === undefined) return { json: "null", text: null };
   const text = Buffer.isBuffer(buf) ? buf.toString("utf8") : String(buf);
   try {
-    return JSON.parse(text);
+    JSON.parse(text);
+    return { json: text.trim().replace(/[\r\n]+/g, " "), text: null };
   } catch {
-    return text;
+    return { json: JSON.stringify(text), text };
   }
 }
 
@@ -26,39 +30,36 @@ function headersToObject(headers) {
   return out;
 }
 
-// One Kafka message as it will appear in the request body.
+// One Kafka message as JSON text for the request body. `text` is set when the value was not JSON (used by `single`).
 export function encodeMessage(message, topic, partition, payload) {
-  const value = parseValue(message.value);
+  const value = valueJson(message.value);
   if (payload === "value") return value;
-  return {
+  const meta = {
     topic,
     partition,
     offset: message.offset,
     timestamp: message.timestamp,
     key: message.key === null || message.key === undefined ? null : message.key.toString("utf8"),
     headers: headersToObject(message.headers),
-    value,
   };
+  return { json: `${JSON.stringify(meta).slice(0, -1)},"value":${value.json}}`, text: null };
 }
 
 // Request bodies for one chunk of messages. Each entry carries the messages it covers, so a rejected body can go to the DLQ.
 export function buildRequests(messages, topic, partition, sink) {
   const items = messages.map((m) => encodeMessage(m, topic, partition, sink.payload));
   if (sink.bodyFormat === "single") {
-    return items.map((item, i) => {
-      const isText = typeof item === "string";
-      return {
-        body: isText ? item : JSON.stringify(item),
-        contentType: isText ? "text/plain; charset=utf-8" : "application/json",
-        messages: [messages[i]],
-      };
-    });
+    return items.map((item, i) => ({
+      body: item.text ?? item.json,
+      contentType: item.text === null ? "application/json" : "text/plain; charset=utf-8",
+      messages: [messages[i]],
+    }));
   }
   if (sink.bodyFormat === "json-array") {
-    return [{ body: JSON.stringify(items), contentType: "application/json", messages }];
+    return [{ body: `[${items.map((i) => i.json).join(",")}]`, contentType: "application/json", messages }];
   }
   // ndjson: one JSON value per line. Strings are JSON-quoted so a value with a newline cannot split into two records.
-  return [{ body: items.map((item) => JSON.stringify(item)).join("\n") + "\n", contentType: "application/x-ndjson", messages }];
+  return [{ body: items.map((i) => i.json).join("\n") + "\n", contentType: "application/x-ndjson", messages }];
 }
 
 export function isRetryable(status) {

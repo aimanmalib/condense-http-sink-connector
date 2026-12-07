@@ -75,7 +75,7 @@ export function loadConfig(env, version = "0.0.0") {
       saslMechanism: oneOf(env, "KAFKA_SASL_MECHANISM", ["scram-sha-512", "scram-sha-256", "plain"], "scram-sha-512"),
       ssl: (env.KAFKA_SSL || "false").toLowerCase() === "true",
       topics,
-      fromBeginning: (env.START_FROM || "latest").toLowerCase() === "earliest",
+      fromBeginning: oneOf(env, "START_FROM", ["latest", "earliest"], "latest") === "earliest",
     },
     http: {
       url,

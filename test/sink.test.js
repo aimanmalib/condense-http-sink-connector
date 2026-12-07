@@ -27,6 +27,7 @@ test("config: rejects missing and malformed values", () => {
   assert.throws(() => loadConfig({ ...base, BODY_FORMAT: "xml" }), /BODY_FORMAT/);
   assert.throws(() => loadConfig({ ...base, HTTP_HEADERS: "Bearer x" }), /JSON object/);
   assert.throws(() => loadConfig({ ...base, KAFKA_USERNAME: "u" }), /both/);
+  assert.throws(() => loadConfig({ ...base, START_FROM: "earlist" }), /START_FROM/);
 });
 
 test("ndjson: one line per message, strings quoted so newlines cannot split a record", () => {
@@ -34,6 +35,23 @@ test("ndjson: one line per message, strings quoted so newlines cannot split a re
   assert.equal(r.contentType, "application/x-ndjson");
   assert.equal(r.body, '{"a":1}\n"plain\\ntext"\n');
   assert.equal(r.messages.length, 2);
+});
+
+test("values pass through as written: big integers, trailing zeros, pretty-printed JSON", () => {
+  const big = '{"id":12345678901234567890,"fuel":1.10}';
+  const pretty = '{\n  "a": 1\n}';
+  const [r] = buildRequests([msg(1, big), msg(2, pretty)], "t", 0, sink());
+  assert.equal(r.body, `${big}\n{   "a": 1 }\n`);
+  const [e] = buildRequests([msg(1, big)], "t", 0, sink({ bodyFormat: "json-array", payload: "envelope" }));
+  assert.ok(e.body.endsWith(`"value":${big}}]`), e.body);
+  const [s1] = buildRequests([msg(1, big)], "t", 0, sink({ bodyFormat: "single" }));
+  assert.equal(s1.body, big);
+});
+
+test("a null value (tombstone) is sent as null", () => {
+  const [r] = buildRequests([{ offset: "1", timestamp: "0", key: null, value: null, headers: {} }], "t", 0, sink({ bodyFormat: "json-array", payload: "envelope" }));
+  assert.deepEqual(JSON.parse(r.body)[0].value, null);
+  assert.equal(JSON.parse(r.body)[0].key, null);
 });
 
 test("json-array and envelope payload", () => {
