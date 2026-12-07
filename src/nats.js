@@ -6,7 +6,6 @@ import { sendChunk, chunks, recordBytes, DeliveryError, RejectedError, StoppingE
 import { waiter } from "./wait.js";
 
 export const DLQ_SUFFIX = ".dlq";
-const HAND_BACK_MS = 100;
 
 // Does a stream subject (may hold wildcards) capture everything `wanted` (may hold wildcards too) can match?
 export function covers(streamSubject, wanted) {
@@ -396,10 +395,9 @@ export async function runNats({ cfg, log, metrics, post, stopping, totals }) {
     // open would be delivered straight back to this process, which is leaving.
     await messages.close().catch(() => undefined);
     await nc.flush().catch(() => undefined);
-    // Then hand back what was not delivered, oldest first, instead of making the next start wait for ACK_WAIT.
-    // With a delay the server queues them by sequence; handed back at once they come back in another order (measured
-    // on nats-server 2.15: 2, 3, ..., n, 1).
-    for (const m of inbox.inHand().sort((a, b) => a.seq - b.seq)) m.js.nak(HAND_BACK_MS);
+    // Then hand back what was not delivered, instead of making the next start wait for ACK_WAIT.
+    // (nats-server 2.15 returns them as 2, 3, ..., n, 1; the next start sorts what it is owed, see `owed`.)
+    for (const m of inbox.inHand()) m.js.nak();
     await nc.drain().catch(() => undefined);
   }
 
